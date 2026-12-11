@@ -1,6 +1,5 @@
---extra-index-url https://download.pytorch.org/whl/cu132
+--extra-index-url https://download.pytorch.org/whl/cu134
 torch>=2.15.0
-tokenizers>=0.23.3
 transformers>=5.27.0
 safetensors>=0.8.0
 numpy>=2.5.5
