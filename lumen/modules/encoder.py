@@ -8,31 +8,32 @@ from .common import Block, RMSNorm, RotaryEmbedding, sliding_causal_mask
 
 
 class ByteEncoder(nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        self.cfg = cfg
-        d = cfg.d_lang
-        self.embed = nn.Embedding(cfg.vocab_size, d)
-        rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
-        self.layers = nn.ModuleList(
-            Block(d, cfg.n_heads_lang, rope=rope) for _ in range(cfg.enc_layers))
-        self.norm = RMSNorm(d)
-        self.pool_query = nn.Parameter(torch.randn(d) * d ** -0.5)
-        self.to_core = nn.Linear(d, cfg.d_core, bias=False)
-        self.out_norm = RMSNorm(cfg.d_core)
+	def __init__(self, cfg):
+		super().__init__()
+		self.cfg = cfg
+		d = cfg.d_lang
+		self.embed = nn.Embedding(cfg.vocab_size, d)
+		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
+		self.layers = nn.ModuleList(
+			Block(d, cfg.n_heads_lang, rope=rope) for _ in range(cfg.enc_layers)
+		)
+		self.norm = RMSNorm(d)
+		self.pool_query = nn.Parameter(torch.randn(d) * d ** -0.5)
+		self.to_core = nn.Linear(d, cfg.d_core, bias=False)
+		self.out_norm = RMSNorm(cfg.d_core)
 
-    def forward(self, x: torch.Tensor, patcher):
-        """x: [B, T] uint8/long -> (byte states [B,T,d_lang], concepts [B,C,d_core])."""
-        B, T = x.shape
-        C = patcher.num_patches(T)
-        P = T // C
-        h = self.embed(x.long())
-        mask = sliding_causal_mask(T, self.cfg.local_window, x.device)
-        for layer in self.layers:
-            h = layer(h, mask=mask)
-        h = self.norm(h)
-        # attention pooling restricted to bytes inside each patch
-        hp = h.view(B, C, P, -1)
-        w = torch.softmax((hp @ self.pool_query) * hp.shape[-1] ** -0.5, dim=-1)
-        pooled = (w.unsqueeze(-1) * hp).sum(dim=2)
-        return h, self.out_norm(self.to_core(pooled))
+	def forward(self, x: torch.Tensor, patcher):
+		"""x: [B, T] uint8/long -> (byte states [B,T,d_lang], concepts [B,C,d_core])."""
+		B, T = x.shape
+		C = patcher.num_patches(T)
+		P = T // C
+		h = self.embed(x.long())
+		mask = sliding_causal_mask(T, self.cfg.local_window, x.device)
+		for layer in self.layers:
+			h = layer(h, mask=mask)
+		h = self.norm(h)
+		# attention pooling restricted to bytes inside each patch
+		hp = h.view(B, C, P, -1)
+		w = torch.softmax((hp @ self.pool_query) * hp.shape[-1] ** -0.5, dim=-1)
+		pooled = (w.unsqueeze(-1) * hp).sum(dim=2)
+		return h, self.out_norm(self.to_core(pooled))

@@ -8,87 +8,92 @@ from pathlib import Path
 
 @dataclass
 class ModelConfig:
-    model_type: str = "lumen"  # "lumen" | "baseline"
-    vocab_size: int = 256
+	model_type: str = "lumen"  # "lumen" | "baseline"
+	vocab_size: int = 256
 
-    # Language I/O
-    d_lang: int = 128
-    n_heads_lang: int = 4
-    enc_layers: int = 2
-    dec_layers: int = 2
-    local_window: int = 512  # causal sliding window over bytes
-    patcher: str = "fixed"  # "fixed" | "entropy" (stub)
-    patch_size: int = 4
+	# Language I/O
+	d_lang: int = 128
+	n_heads_lang: int = 4
+	enc_layers: int = 2
+	dec_layers: int = 2
+	local_window: int = 512  # causal sliding window over bytes
+	patcher: str = "fixed"  # "fixed" | "entropy" (stub)
+	patch_size: int = 4
 
-    # Reasoning core
-    d_core: int = 256
-    n_heads_core: int = 4
-    core_layers: int = 2  # layers in the shared block
-    n_loops: int = 4  # R
-    beta_init: float = 1.0
-    ffn_mult: float = 8 / 3
+	# Reasoning core
+	d_core: int = 256
+	n_heads_core: int = 4
+	core_layers: int = 2  # layers in the shared block
+	n_loops: int = 4  # R
+	beta_init: float = 1.0
+	ffn_mult: float = 8 / 3
 
-    # Optional modules (stages 2-5)
-    use_static_memory: bool = False
-    use_context_memory: bool = False
-    use_router: bool = False
-    memory_gate_init: float = 0.1
+	# Optional modules (stages 2-5)
+	use_static_memory: bool = False
+	use_context_memory: bool = False
+	use_router: bool = False
+	memory_gate_init: float = 0.1
 
-    # Baseline (dense causal byte transformer)
-    d_model: int = 256
-    n_layers: int = 6
-    n_heads: int = 4
+	# Baseline (dense causal byte transformer)
+	d_model: int = 256
+	n_layers: int = 6
+	n_heads: int = 4
 
-    max_seq_len: int = 1024
-    rope_base: float = 10000.0
+	max_seq_len: int = 1024
+	rope_base: float = 10000.0
 
 
 @dataclass
 class TrainConfig:
-    dataset: str = "tinystories"  # "tinystories" | "fineweb-edu"
-    data_dir: str = "data"
-    train_bytes: int = 200_000_000
-    val_bytes: int = 2_000_000
-    seq_len: int = 1024
-    batch_size: int = 16
-    grad_accum: int = 1
-    steps: int = 5000
-    warmup: int = 200
-    lr_adamw: float = 3e-3
-    lr_muon: float = 0.02
-    weight_decay: float = 0.0
-    grad_clip: float = 1.0
-    z_loss: float = 1e-4
-    grad_ckpt: bool = False
-    dtype: str = "bf16"
-    eval_every: int = 250
-    eval_batches: int = 20
-    save_every: int = 1000
-    log_every: int = 10
-    out_dir: str = "runs/nano"
-    seed: int = 0
-    compile: bool = False
+	dataset: str = "tinystories"  # "tinystories" | "fineweb-edu"
+	data_dir: str = "data"
+	train_bytes: int = 200_000_000
+	val_bytes: int = 2_000_000
+	seq_len: int = 1024
+	batch_size: int = 16
+	grad_accum: int = 1
+	steps: int = 5000
+	warmup: int = 200
+	lr_adamw: float = 3e-3
+	lr_muon: float = 0.02
+	weight_decay: float = 0.0
+	grad_clip: float = 1.0
+	z_loss: float = 1e-4
+	grad_ckpt: bool = False
+	dtype: str = "bf16"
+	eval_every: int = 250
+	eval_batches: int = 20
+	save_every: int = 1000
+	log_every: int = 10
+	out_dir: str = "runs/nano"
+	seed: int = 0
+	compile: bool = False
 
 
 @dataclass
 class Config:
-    model: ModelConfig = field(default_factory=ModelConfig)
-    train: TrainConfig = field(default_factory=TrainConfig)
+	model: ModelConfig = field(default_factory=ModelConfig)
+	train: TrainConfig = field(default_factory=TrainConfig)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+	def to_dict(self) -> dict:
+		return asdict(self)
 
 
 def _fill(cls, data: dict):
-    known = {f.name for f in fields(cls)}
-    unknown = set(data) - known
-    if unknown:
-        raise ValueError(f"Unknown keys for {cls.__name__}: {sorted(unknown)}")
-    return cls(**data)
+	known = {f.name for f in fields(cls)}
+	unknown = set(data) - known
+
+	if unknown:
+		raise ValueError(f"Unknown keys for {cls.__name__}: {sorted(unknown)}")
+
+	return cls(**data)
 
 
 def load_config(path: str | Path) -> Config:
-    with open(path, "rb") as f:
-        raw = tomllib.load(f)
-    return Config(model=_fill(ModelConfig, raw.get("model", {})),
-                  train=_fill(TrainConfig, raw.get("train", {})))
+	with open(path, "rb") as f:
+		raw = tomllib.load(f)
+
+	return Config(
+		model=_fill(ModelConfig, raw.get("model", {})),
+		train=_fill(TrainConfig, raw.get("train", {}))
+	)
