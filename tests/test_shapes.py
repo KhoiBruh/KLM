@@ -6,42 +6,42 @@ from lumen.model import LumenModel, build_model, count_params, flops_per_byte
 
 
 def test_tensor_contracts():
-    cfg = tiny_cfg()
-    m = LumenModel(cfg)
-    x = torch.randint(0, 256, (3, 32))
-    h_bytes, h0 = m.encoder(x, m.patcher)
-    assert h_bytes.shape == (3, 32, cfg.d_lang)
-    assert h0.shape == (3, 32 // cfg.patch_size, cfg.d_core)
-    h = m.core(h0)
-    assert h.shape == h0.shape
-    assert m(x).shape == (3, 32, 256)
+	cfg = tiny_cfg()
+	m = LumenModel(cfg)
+	x = torch.randint(0, 256, (3, 32))
+	h_bytes, h0 = m.encoder(x, m.patcher)
+	assert h_bytes.shape == (3, 32, cfg.d_lang)
+	assert h0.shape == (3, 32 // cfg.patch_size, cfg.d_core)
+	h = m.core(h0)
+	assert h.shape == h0.shape
+	assert m(x).shape == (3, 32, 256)
 
 
 def test_baseline_shape():
-    m = build_model(tiny_cfg(model_type="baseline"))
-    assert m(torch.randint(0, 256, (2, 16))).shape == (2, 16, 256)
+	m = build_model(tiny_cfg(model_type="baseline"))
+	assert m(torch.randint(0, 256, (2, 16))).shape == (2, 16, 256)
 
 
 def test_bad_length_rejected():
-    with pytest.raises(ValueError):
-        LumenModel(tiny_cfg())(torch.randint(0, 256, (1, 10)))
+	with pytest.raises(ValueError):
+		LumenModel(tiny_cfg())(torch.randint(0, 256, (1, 10)))
 
 
 @pytest.mark.parametrize("flag", ["use_static_memory", "use_context_memory", "use_router"])
 def test_unimplemented_stages_fail_loudly(flag):
-    with pytest.raises(NotImplementedError):
-        LumenModel(tiny_cfg(**{flag: True}))
+	with pytest.raises(NotImplementedError):
+		LumenModel(tiny_cfg(**{flag: True}))
 
 
 def test_param_and_flop_counts_positive():
-    m = LumenModel(tiny_cfg())
-    assert count_params(m) > 0 and flops_per_byte(m) > 0
+	m = LumenModel(tiny_cfg())
+	assert count_params(m) > 0 and flops_per_byte(m) > 0
 
 
 def test_grad_ckpt_matches():
-    m = LumenModel(tiny_cfg()).train()
-    x = torch.randint(0, 256, (2, 32))
-    a = m(x)
-    m.set_grad_ckpt(True)
-    b = m(x)
-    assert torch.allclose(a, b, atol=1e-6)
+	m = LumenModel(tiny_cfg()).train()
+	x = torch.randint(0, 256, (2, 32))
+	a = m(x)
+	m.set_grad_ckpt(True)
+	b = m(x)
+	assert torch.allclose(a, b, atol=1e-6)
