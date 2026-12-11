@@ -1,0 +1,20 @@
+# Dense causal byte Transformer baseline, roughly matched to nano FLOPs/byte
+[model]
+model_type = "baseline"
+d_model = 192
+n_layers = 4
+n_heads = 4
+max_seq_len = 1024
+
+[train]
+dataset = "tinystories"
+train_bytes = 200_000_000
+val_bytes = 2_000_000
+seq_len = 1024
+batch_size = 16
+steps = 3000
+warmup = 200
+lr_adamw = 3e-3
+lr_muon = 0.02
+eval_every = 250
+out_dir = "runs/baseline_nano"

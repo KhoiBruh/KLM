@@ -1,0 +1,38 @@
+"""Causal byte decoder; cross-attends to concepts shifted by one patch."""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+
+from .common import Block, RMSNorm, RotaryEmbedding, sliding_causal_mask
+
+
+class ByteDecoder(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_lang
+        rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
+        self.layers = nn.ModuleList(
+            Block(d, cfg.n_heads_lang, rope=rope, cross_dim=cfg.d_core)
+            for _ in range(cfg.dec_layers))
+        self.bos = nn.Parameter(torch.zeros(1, 1, cfg.d_core))
+        self.norm = RMSNorm(d)
+        self.lm_head = nn.Linear(d, cfg.vocab_size, bias=False)
+
+    def forward(self, h_bytes, concepts, patch_ids):
+        """h_bytes [B,T,d_lang], concepts [B,C,d_core], patch_ids [T] -> logits [B,T,256].
+
+        Byte t (in patch i) sees ctx[0..i] where ctx = [bos, c_0, ..., c_{C-2}],
+        i.e. only concepts of patches strictly before i.
+        """
+        B, T, _ = h_bytes.shape
+        ctx = torch.cat([self.bos.expand(B, -1, -1).to(concepts.dtype),
+                         concepts[:, :-1]], dim=1)  # [B, C, d_core]
+        C = ctx.shape[1]
+        ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= patch_ids[:, None]
+        mask = sliding_causal_mask(T, self.cfg.local_window, h_bytes.device)
+        h = h_bytes
+        for layer in self.layers:
+            h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask)
+        return self.lm_head(self.norm(h))

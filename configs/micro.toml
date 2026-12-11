@@ -1,0 +1,31 @@
+# LUMEN micro: cloud GPU config (~24GB)
+[model]
+model_type = "lumen"
+d_lang = 256
+n_heads_lang = 4
+enc_layers = 2
+dec_layers = 2
+local_window = 512
+patcher = "fixed"
+patch_size = 4
+d_core = 512
+n_heads_core = 8
+core_layers = 4
+n_loops = 4
+max_seq_len = 4096
+
+[train]
+dataset = "fineweb-edu"
+train_bytes = 5_000_000_000
+val_bytes = 10_000_000
+seq_len = 4096
+batch_size = 16
+grad_accum = 2
+steps = 20000
+warmup = 500
+lr_adamw = 2e-3
+lr_muon = 0.02
+grad_ckpt = true
+eval_every = 500
+out_dir = "runs/micro"
+compile = true

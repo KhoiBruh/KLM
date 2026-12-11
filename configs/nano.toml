@@ -1,0 +1,28 @@
+# LUMEN nano: dev config for RTX 3050 4GB
+[model]
+model_type = "lumen"
+d_lang = 128
+n_heads_lang = 4
+enc_layers = 2
+dec_layers = 2
+local_window = 512
+patcher = "fixed"
+patch_size = 4
+d_core = 256
+n_heads_core = 4
+core_layers = 2
+n_loops = 4
+max_seq_len = 1024
+
+[train]
+dataset = "tinystories"
+train_bytes = 200_000_000
+val_bytes = 2_000_000
+seq_len = 1024
+batch_size = 16
+steps = 3000
+warmup = 200
+lr_adamw = 3e-3
+lr_muon = 0.02
+eval_every = 250
+out_dir = "runs/nano"
