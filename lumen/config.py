@@ -57,8 +57,7 @@ class TrainConfig:
 	grad_accum: int = 1
 	steps: int = 5000
 	warmup: int = 200
-	lr_adamw: float = 3e-3
-	lr_muon: float = 0.02
+	learn_rate: float = 3e-3  # single LR shared by Muon and AdamW
 	min_lr_ratio: float = 0.1  # cosine floor, fraction of peak LR
 	ema_decay: float = 0.0  # >0: save EMA weights instead of raw final weights
 	lr_schedule: str = "cosine"  # "cosine" | "wsd" (constant, then linear cooldown)

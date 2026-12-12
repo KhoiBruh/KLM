@@ -75,7 +75,7 @@ def main():
 	model = build_model(mc).to(device)
 	model.set_grad_ckpt(tc.grad_ckpt)
 	fwd = torch.compile(model) if tc.compile else model
-	opts = build_optimizers(model, tc.lr_muon, tc.lr_adamw, tc.weight_decay)
+	opts = build_optimizers(model, tc.learn_rate, tc.weight_decay)
 	ema = None
 	if tc.ema_decay > 0:
 		ema = {n: p.detach().clone() for n, p in model.named_parameters()}

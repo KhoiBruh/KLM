@@ -41,7 +41,7 @@ def prepare(dataset: str, data_dir: str, train_bytes: int, val_bytes: int) -> tu
 				buf.append(b)
 				written += len(b)
 				if len(buf) >= 4096:
-					f.write(b"".join(buf));
+					f.write(b"".join(buf))
 					buf.clear()
 				if written >= budget:
 					break

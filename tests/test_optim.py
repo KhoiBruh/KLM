@@ -26,7 +26,7 @@ def test_newton_schulz_roughly_orthogonal():
 
 def test_optimizers_reduce_loss():
 	m = LumenModel(tiny_cfg())
-	opts = build_optimizers(m, 0.02, 3e-3)
+	opts = build_optimizers(m, 3e-3)
 	assert any(isinstance(o, Muon) for o in opts)
 	x = torch.randint(0, 256, (2, 32))
 	losses = []

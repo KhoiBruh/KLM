@@ -67,7 +67,8 @@ class Muon(torch.optim.Optimizer):
 				buf.lerp_(g, 1 - group["momentum"])
 				g = g.lerp(buf, group["momentum"]) if group["nesterov"] else buf
 				u = zeropower_via_newtonschulz5(g, group["ns_steps"])
-				scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
+				# RMS(u)=1/sqrt(max(rows,cols)); 0.5 matches AdamW's empirical update RMS (~0.5*lr).
+				scale = 0.5 * max(p.size(0), p.size(1)) ** 0.5
 				if group["weight_decay"]:
 					p.mul_(1 - group["lr"] * group["weight_decay"])
 
@@ -92,8 +93,7 @@ def split_params(model: nn.Module):
 
 def build_optimizers(
 	model: nn.Module,
-	lr_muon: float,
-	lr_adamw: float,
+	learn_rate: float,
 	weight_decay: float = 0.0
 ):
 	muon, adamw = split_params(model)
@@ -102,7 +102,7 @@ def build_optimizers(
 		opts.append(
 			Muon(
 				[p for _, p in muon],
-				lr_muon,
+				learn_rate,
 				weight_decay=weight_decay
 			)
 		)
@@ -111,7 +111,7 @@ def build_optimizers(
 		opts.append(
 			torch.optim.AdamW(
 				[p for _, p in adamw],
-				lr_adamw,
+				learn_rate,
 				(0.9, 0.95),
 				weight_decay=0.0,
 				fused=all(p.is_cuda for _, p in adamw)
