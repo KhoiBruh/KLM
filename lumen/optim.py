@@ -33,11 +33,32 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
 	return X.to(G.dtype)
 
 
+@torch.no_grad()
+def _zeropower_batched(Gs, steps: int = 5):
+	"""Same NS5 as zeropower_via_newtonschulz5, batched over same-shape matrices (one bmm)."""
+	a, b, c = 3.4445, -4.7750, 2.0315
+	X = torch.stack(Gs).bfloat16()
+	transposed = X.size(1) > X.size(2)
+	if transposed:
+		X = X.transpose(1, 2)
+
+	X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+	for _ in range(steps):
+		A = X @ X.transpose(1, 2)
+		B = b * A + c * (A @ A)
+		X = a * X + B @ X
+
+	if transposed:
+		X = X.transpose(1, 2)
+
+	return X.to(Gs[0].dtype).unbind(0)
+
+
 class Muon(torch.optim.Optimizer):
 	def __init__(
 		self,
 		params,
-		lr=0.02,
+		lr=3e-3,
 		momentum=0.95,
 		nesterov=True,
 		ns_steps=5,
@@ -54,25 +75,43 @@ class Muon(torch.optim.Optimizer):
 	def step(self, closure=None):
 		loss = closure() if closure is not None else None
 		for group in self.param_groups:
+			params, grads, bufs = [], [], []
 			for p in group["params"]:
 				if p.grad is None:
 					continue
 
-				g = p.grad
 				state = self.state[p]
 				if "buf" not in state:
-					state["buf"] = torch.zeros_like(g)
+					state["buf"] = torch.zeros_like(p.grad)
 
-				buf = state["buf"]
-				buf.lerp_(g, 1 - group["momentum"])
-				g = g.lerp(buf, group["momentum"]) if group["nesterov"] else buf
-				u = zeropower_via_newtonschulz5(g, group["ns_steps"])
+				params.append(p)
+				grads.append(p.grad)
+				bufs.append(state["buf"])
+
+			torch._foreach_lerp_(bufs, grads, 1 - group["momentum"])
+			eff = grads
+			if group["nesterov"]:
+				torch._foreach_lerp_(grads, bufs, group["momentum"])
+			else:
+				eff = bufs
+
+			todo = list(zip(params, eff))
+
+			# Batch Newton-Schulz by shape: dozens of tiny per-matrix launches -> one bmm per shape.
+			groups = {}
+			for p, g in todo:
+				groups.setdefault(tuple(g.shape), []).append((p, g))
+
+			for (rows, cols), items in groups.items():
+				us = _zeropower_batched([g for _, g in items], group["ns_steps"])
 				# RMS(u)=1/sqrt(max(rows,cols)); 0.5 matches AdamW's empirical update RMS (~0.5*lr).
-				scale = 0.5 * max(p.size(0), p.size(1)) ** 0.5
+				scale = 0.5 * max(rows, cols) ** 0.5
+				ps = [p for p, _ in items]
 				if group["weight_decay"]:
-					p.mul_(1 - group["lr"] * group["weight_decay"])
+					f = 1 - group["lr"] * group["weight_decay"]
+					torch._foreach_mul_(ps, [f] * len(ps))
 
-				p.add_(u, alpha=-group["lr"] * scale)
+				torch._foreach_add_(ps, list(us), alpha=-group["lr"] * scale)
 
 		return loss
 

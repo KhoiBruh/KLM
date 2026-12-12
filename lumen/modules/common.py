@@ -134,8 +134,18 @@ class GatedResidual(nn.Module):
 		return h + self.gate * self.norm(update)
 
 
+_mask_cache = {}
+
+
 def sliding_causal_mask(L: int, window: int, device) -> torch.Tensor:
-	"""Boolean mask [L, L]: True = may attend."""
-	i = torch.arange(L, device=device)
-	d = i[:, None] - i[None, :]
-	return (d >= 0) & (d < window)
+	"""Boolean mask [L, L]: True = may attend. Cached (bounded) — training reuses one shape per step."""
+	key = (L, window, str(device))
+	m = _mask_cache.get(key)
+	if m is None:
+		i = torch.arange(L, device=device)
+		d = i[:, None] - i[None, :]
+		m = (d >= 0) & (d < window)
+		if len(_mask_cache) >= 16:
+			_mask_cache.clear()
+		_mask_cache[key] = m
+	return m
