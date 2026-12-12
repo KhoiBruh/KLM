@@ -122,7 +122,7 @@ def main():
 				f"{sample.decode('utf-8', errors='replace')!r}"
 			)
 
-			sm = getattr(model.core, "static_memory", None)
+			sm = getattr(getattr(model, "core", None), "static_memory", None)
 			if sm is not None:
 				xv, _ = val_s.batch(device)  # eager recount batch (counts are skipped while compiling)
 				with torch.no_grad():
