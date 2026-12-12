@@ -55,7 +55,7 @@ class Attention(nn.Module):
 
 	def __init__(
 		self, dim: int, n_heads: int, ctx_dim: int | None = None,
-		rope: RotaryEmbedding | None = None
+		rope: RotaryEmbedding | None = None, qk_norm: bool = False
 	):
 		super().__init__()
 		assert dim % n_heads == 0
@@ -66,6 +66,8 @@ class Attention(nn.Module):
 		self.kv = nn.Linear(ctx_dim, 2 * dim, bias=False)
 		self.o = nn.Linear(dim, dim, bias=False)
 		self.rope = rope
+		self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
+		self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
 
 	def _split(self, x):
 		B, L, _ = x.shape
@@ -76,13 +78,15 @@ class Attention(nn.Module):
 		q = self._split(self.q(x))
 		k, v = self.kv(ctx).chunk(2, dim=-1)
 		k, v = self._split(k), self._split(v)
+		if self.q_norm is not None:
+			q, k = self.q_norm(q), self.k_norm(k)
 		if self.rope is not None:
 			q, k = self.rope(q), self.rope(k)
 
 		y = F.scaled_dot_product_attention(
 			q, k, v, attn_mask=mask,
 			is_causal=is_causal and mask is None
-			)
+		)
 		B, H, L, Dh = y.shape
 		return self.o(y.transpose(1, 2).reshape(B, L, H * Dh))
 
@@ -92,19 +96,20 @@ class Block(nn.Module):
 
 	def __init__(
 		self,
-        dim: int,
-        n_heads: int,
-        rope=None,
-        ffn_mult: float = 8 / 3,
-		cross_dim: int | None = None
+		dim: int,
+		n_heads: int,
+		rope=None,
+		ffn_mult: float = 8 / 3,
+		cross_dim: int | None = None,
+		qk_norm: bool = False
 	):
 		super().__init__()
 		self.norm1 = RMSNorm(dim)
-		self.attn = Attention(dim, n_heads, rope=rope)
+		self.attn = Attention(dim, n_heads, rope=rope, qk_norm=qk_norm)
 		self.cross = None
 		if cross_dim is not None:
 			self.norm_c = RMSNorm(dim)
-			self.cross = Attention(dim, n_heads, ctx_dim=cross_dim)
+			self.cross = Attention(dim, n_heads, cross_dim, qk_norm=qk_norm)
 
 		self.norm2 = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, ffn_mult)
@@ -118,7 +123,7 @@ class Block(nn.Module):
 
 
 class GatedResidual(nn.Module):
-	"""h + g * RMSNorm(update), scalar-per-channel gate initialised small."""
+	"""h + g * RMSNorm(update), scalar-per-channel gate initialized small."""
 
 	def __init__(self, dim: int, init: float = 0.1):
 		super().__init__()

@@ -16,14 +16,15 @@ class LoopedCore(nn.Module):
 		d = cfg.d_core
 		rope = RotaryEmbedding(
 			d // cfg.n_heads_core,
-			cfg.max_seq_len // cfg.patch_size + 1, cfg.rope_base
-			)
+			cfg.max_seq_len // cfg.patch_size + 1,
+			cfg.rope_base
+		)
 		self.layers = nn.ModuleList(
-			Block(d, cfg.n_heads_core, rope=rope, ffn_mult=cfg.ffn_mult)
+			Block(d, cfg.n_heads_core, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
 			for _ in range(cfg.core_layers)
 		)
 		self.step_emb = nn.Embedding(cfg.n_loops, d)
-		nn.init.normal_(self.step_emb.weight, std=0.02)
+		nn.init.normal_(self.step_emb.weight, std=d ** -0.5)
 		self.beta = nn.Parameter(torch.tensor(cfg.beta_init))
 		self.in_norm = RMSNorm(d)
 		self.out_norm = RMSNorm(d)

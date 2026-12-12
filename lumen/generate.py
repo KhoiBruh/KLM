@@ -17,7 +17,7 @@ def next_byte_logits(model, ctx: torch.Tensor) -> torch.Tensor:
 	pad = (-L) % P
 
 	if pad:  # right padding is invisible to position L-1 (causality)
-		ctx = torch.cat([ctx, ctx.new_zeros(ctx.shape[0], pad)], dim=1)
+		ctx = torch.cat([ctx, ctx.new_zeros(ctx.shape[0], pad)], 1)
 		if ctx.shape[1] > max_len:
 			ctx = ctx[:, P:]
 			L -= P
@@ -37,7 +37,7 @@ def generate(
 	for _ in range(max_new):
 		logits = next_byte_logits(model, ctx)
 		if temperature <= 0:
-			nxt = logits.argmax(-1, keepdim=True)
+			nxt = logits.argmax(-1, True)
 		else:
 			logits = logits / temperature
 			if top_k:
@@ -50,7 +50,7 @@ def generate(
 			break
 
 		out.append(b)
-		ctx = torch.cat([ctx, nxt], dim=1)
+		ctx = torch.cat([ctx, nxt], 1)
 
 	model.train(was_training)
 

@@ -57,7 +57,7 @@ class ByteSampler:
 	"""Random contiguous windows of seq_len+1 bytes (input + shifted target)."""
 
 	def __init__(self, path: Path, seq_len: int, batch_size: int, seed: int = 0):
-		self.data = np.memmap(path, dtype=np.uint8, mode="r")
+		self.data = np.memmap(path, np.uint8, "r")
 		self.seq_len, self.batch_size = seq_len, batch_size
 		self.rng = np.random.default_rng(seed)
 

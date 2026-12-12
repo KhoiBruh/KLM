@@ -19,6 +19,9 @@ class ModelConfig:
 	local_window: int = 512  # causal sliding window over bytes
 	patcher: str = "fixed"  # "fixed" | "entropy" (stub)
 	patch_size: int = 4
+	pooler: str = "attn"  # "attn" (weighted pool) | "flatten" (concat+linear, fixed patches only)
+	use_qk_norm: bool = False
+	tie_embeddings: bool = False
 
 	# Reasoning core
 	d_core: int = 256
@@ -56,6 +59,10 @@ class TrainConfig:
 	warmup: int = 200
 	lr_adamw: float = 3e-3
 	lr_muon: float = 0.02
+	min_lr_ratio: float = 0.1  # cosine floor, fraction of peak LR
+	ema_decay: float = 0.0  # >0: save EMA weights instead of raw final weights
+	lr_schedule: str = "cosine"  # "cosine" | "wsd" (constant, then linear cooldown)
+	cooldown_ratio: float = 0.2  # wsd: fraction of training spent cooling down to 0
 	weight_decay: float = 0.0
 	grad_clip: float = 1.0
 	z_loss: float = 1e-4
@@ -94,6 +101,6 @@ def load_config(path: str | Path) -> Config:
 		raw = tomllib.load(f)
 
 	return Config(
-		model=_fill(ModelConfig, raw.get("model", {})),
-		train=_fill(TrainConfig, raw.get("train", {}))
+		_fill(ModelConfig, raw.get("model", {})),
+		_fill(TrainConfig, raw.get("train", {}))
 	)

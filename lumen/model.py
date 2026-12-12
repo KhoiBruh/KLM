@@ -20,7 +20,7 @@ def _init_weights(module: nn.Module):
 		if isinstance(m, nn.Linear):
 			nn.init.normal_(m.weight, std=m.in_features ** -0.5)
 		elif isinstance(m, nn.Embedding) and m.weight.shape[0] == 256:
-			nn.init.normal_(m.weight, std=1.0)
+			nn.init.normal_(m.weight, std=m.weight.shape[1] ** -0.5)
 
 
 class LumenModel(nn.Module):
@@ -32,7 +32,9 @@ class LumenModel(nn.Module):
 		self.core = LoopedCore(cfg)
 		self.decoder = ByteDecoder(cfg)
 		_init_weights(self)
-		nn.init.normal_(self.core.step_emb.weight, std=0.02)
+		nn.init.normal_(self.core.step_emb.weight, std=self.core.step_emb.weight.shape[1] ** -0.5)
+		if cfg.tie_embeddings:
+			self.decoder.lm_head.weight = self.encoder.embed.weight
 
 	def set_grad_ckpt(self, on: bool):
 		self.core.grad_ckpt = on
@@ -55,7 +57,8 @@ class BaselineModel(nn.Module):
 		self.embed = nn.Embedding(cfg.vocab_size, d)
 		rope = RotaryEmbedding(d // cfg.n_heads, cfg.max_seq_len, cfg.rope_base)
 		self.layers = nn.ModuleList(
-			Block(d, cfg.n_heads, rope=rope, ffn_mult=cfg.ffn_mult) for _ in range(cfg.n_layers)
+			Block(d, cfg.n_heads, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
+			for _ in range(cfg.n_layers)
 		)
 		self.norm = RMSNorm(d)
 		self.lm_head = nn.Linear(d, cfg.vocab_size, bias=False)
@@ -91,7 +94,7 @@ def lm_loss(logits, targets, z_loss: float = 0.0):
 	ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long())
 	total = ce
 	if z_loss:
-		total = total + z_loss * torch.logsumexp(logits, dim=-1).pow(2).mean()
+		total = total + z_loss * torch.logsumexp(logits, -1).pow(2).mean()
 
 	return total, ce
 

@@ -99,13 +99,21 @@ def build_optimizers(
 	muon, adamw = split_params(model)
 	opts = []
 	if muon:
-		opts.append(Muon([p for _, p in muon], lr=lr_muon, weight_decay=weight_decay))
+		opts.append(
+			Muon(
+				[p for _, p in muon],
+				lr_muon,
+				weight_decay=weight_decay
+			)
+		)
 
 	if adamw:
 		opts.append(
 			torch.optim.AdamW(
-				[p for _, p in adamw], lr=lr_adamw,
-				betas=(0.9, 0.95), weight_decay=0.0,
+				[p for _, p in adamw],
+				lr_adamw,
+				(0.9, 0.95),
+				weight_decay=0.0,
 				fused=all(p.is_cuda for _, p in adamw)
 			)
 		)

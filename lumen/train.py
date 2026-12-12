@@ -18,12 +18,17 @@ from .model import bpb, build_model, count_params, flops_per_byte, lm_loss
 from .optim import build_optimizers
 
 
-def lr_factor(step: int, warmup: int, total: int) -> float:
+def lr_factor(
+	step: int, warmup: int, total: int, min_ratio: float = 0.1, schedule: str = "cosine", cooldown: float = 0.2
+) -> float:
 	if step < warmup:
 		return (step + 1) / warmup
 
 	p = (step - warmup) / max(1, total - warmup)
-	return 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(p, 1.0)))
+	if schedule == "wsd":
+		return 1.0 if p < 1 - cooldown else max(0.0, 1.0 - (p - (1 - cooldown)) / cooldown)
+
+	return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * min(p, 1.0)))
 
 
 @torch.no_grad()
@@ -71,6 +76,9 @@ def main():
 	model.set_grad_ckpt(tc.grad_ckpt)
 	fwd = torch.compile(model) if tc.compile else model
 	opts = build_optimizers(model, tc.lr_muon, tc.lr_adamw, tc.weight_decay)
+	ema = None
+	if tc.ema_decay > 0:
+		ema = {n: p.detach().clone() for n, p in model.named_parameters()}
 
 	n_params, fpb = count_params(model), flops_per_byte(model)
 	out = Path(tc.out_dir)
@@ -92,7 +100,7 @@ def main():
 	t0 = time.time()
 	run_ce = None
 	for step in range(tc.steps + 1):
-		f = lr_factor(step, tc.warmup, tc.steps)
+		f = lr_factor(step, tc.warmup, tc.steps, tc.min_lr_ratio, tc.lr_schedule, tc.cooldown_ratio)
 		for o in opts:
 			for g in o.param_groups:
 				g["lr"] = g["base_lr"] * f
@@ -104,7 +112,7 @@ def main():
 			print(
 				f"[eval] step {step} val_bpb {val:.4f} | "
 				f"{sample.decode('utf-8', errors='replace')!r}"
-				)
+			)
 
 			if tb:
 				tb.add_scalar("val/bpb", val, step)
@@ -124,6 +132,11 @@ def main():
 
 		model.zero_grad(set_to_none=True)
 
+		if ema is not None:
+			with torch.no_grad():
+				for n, p in model.named_parameters():
+					ema[n].mul_(tc.ema_decay).add_(p.detach(), alpha=1 - tc.ema_decay)
+
 		ce_v = ce.item() if step % tc.log_every == 0 else None
 		if ce_v is not None:
 			if not math.isfinite(ce_v):
@@ -135,7 +148,7 @@ def main():
 			print(
 				f"step {step} train_bpb {bpb(run_ce):.4f} lr×{f:.3f} "
 				f"{nb / el / 1e3:.1f} kB/s"
-				)
+			)
 			log.writerow([step, nb, nb * fpb, bpb(run_ce), val, f, round(el, 1)])
 			log_f.flush()
 			if tb:
@@ -146,6 +159,12 @@ def main():
 
 		if tc.save_every and step and step % tc.save_every == 0:
 			save_model(model, str(out / "model.safetensors"))
+
+	if ema is not None:
+		with torch.no_grad():
+			for n, p in model.named_parameters():
+				p.copy_(ema[n])
+		print(f"saved EMA weights (decay={tc.ema_decay})")
 
 	save_model(model, str(out / "model.safetensors"))
 	log_f.close()

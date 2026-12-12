@@ -14,12 +14,12 @@ class ByteDecoder(nn.Module):
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
 		self.layers = nn.ModuleList(
-			Block(d, cfg.n_heads_lang, rope=rope, cross_dim=cfg.d_core)
+			Block(d, cfg.n_heads_lang, rope, cross_dim=cfg.d_core, qk_norm=cfg.use_qk_norm)
 			for _ in range(cfg.dec_layers)
 		)
 		self.bos = nn.Parameter(torch.zeros(1, 1, cfg.d_core))
 		self.norm = RMSNorm(d)
-		self.lm_head = nn.Linear(d, cfg.vocab_size, bias=False)
+		self.lm_head = nn.Linear(d, cfg.vocab_size, False)
 
 	def forward(self, h_bytes, concepts, patch_ids):
 		"""h_bytes [B,T,d_lang], concepts [B,C,d_core], patch_ids [T] -> logits [B,T,256].
@@ -30,8 +30,9 @@ class ByteDecoder(nn.Module):
 		B, T, _ = h_bytes.shape
 		ctx = torch.cat(
 			[self.bos.expand(B, -1, -1).to(concepts.dtype),
-			 concepts[:, :-1]], dim=1
-			)  # [B, C, d_core]
+			 concepts[:, :-1]],
+			1
+		)  # [B, C, d_core]
 		C = ctx.shape[1]
 		ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= patch_ids[:, None]
 		mask = sliding_causal_mask(T, self.cfg.local_window, h_bytes.device)

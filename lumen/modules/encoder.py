@@ -15,11 +15,17 @@ class ByteEncoder(nn.Module):
 		self.embed = nn.Embedding(cfg.vocab_size, d)
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
 		self.layers = nn.ModuleList(
-			Block(d, cfg.n_heads_lang, rope=rope) for _ in range(cfg.enc_layers)
+			Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
+			for _ in range(cfg.enc_layers)
 		)
 		self.norm = RMSNorm(d)
-		self.pool_query = nn.Parameter(torch.randn(d) * d ** -0.5)
-		self.to_core = nn.Linear(d, cfg.d_core, bias=False)
+		self.pooler = cfg.pooler
+		if self.pooler == "flatten":
+			self.pool_query = None
+			self.to_core = nn.Linear(d * cfg.patch_size, cfg.d_core, False)
+		else:
+			self.pool_query = nn.Parameter(torch.randn(d) * d ** -0.5)
+			self.to_core = nn.Linear(d, cfg.d_core, False)
 		self.out_norm = RMSNorm(cfg.d_core)
 
 	def forward(self, x: torch.Tensor, patcher):
@@ -32,8 +38,11 @@ class ByteEncoder(nn.Module):
 		for layer in self.layers:
 			h = layer(h, mask=mask)
 		h = self.norm(h)
-		# attention pooling restricted to bytes inside each patch
+		# pooling restricted to bytes inside each patch
 		hp = h.view(B, C, P, -1)
-		w = torch.softmax((hp @ self.pool_query) * hp.shape[-1] ** -0.5, dim=-1)
+		if self.pooler == "flatten":
+			return h, self.out_norm(self.to_core(hp.reshape(B, C, P * hp.shape[-1])))
+
+		w = torch.softmax((hp @ self.pool_query) * hp.shape[-1] ** -0.5, -1)
 		pooled = (w.unsqueeze(-1) * hp).sum(dim=2)
 		return h, self.out_norm(self.to_core(pooled))
