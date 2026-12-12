@@ -40,6 +40,12 @@ def test_static_memory_forward():
 	assert m.core.static_memory.usage_stats()["selections"] > 0
 
 
+def test_flex_attention_forward():
+	m = LumenModel(tiny_cfg(use_flex_attention=True))
+	y = m(torch.randint(0, 256, (2, 32)))
+	assert y.shape == (2, 32, 256)
+
+
 def test_param_and_flop_counts_positive():
 	m = LumenModel(tiny_cfg())
 	assert count_params(m) > 0 and flops_per_byte(m) > 0

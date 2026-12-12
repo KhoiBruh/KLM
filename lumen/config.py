@@ -21,6 +21,7 @@ class ModelConfig:
 	patch_size: int = 4
 	pooler: str = "attn"  # "attn" (weighted pool) | "flatten" (concat+linear, fixed patches only)
 	use_qk_norm: bool = False
+	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
 
 	# Reasoning core

@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from .common import Block, RMSNorm, RotaryEmbedding, sliding_causal_mask
+from .common import Block, RMSNorm, RotaryEmbedding, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteDecoder(nn.Module):
@@ -36,8 +36,10 @@ class ByteDecoder(nn.Module):
 		C = ctx.shape[1]
 		ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= patch_ids[:, None]
 		mask = sliding_causal_mask(T, self.cfg.local_window, h_bytes.device)
+		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, h_bytes.device) if self.cfg.use_flex_attention else None
+		ctx_bm = patch_block_mask(B, self.cfg.n_heads_lang, T, C, self.cfg.patch_size, h_bytes.device) if self.cfg.use_flex_attention else None
 		h = h_bytes
 		for layer in self.layers:
-			h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask)
+			h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask, block_mask=bm, ctx_block_mask=ctx_bm)
 
 		return self.lm_head(self.norm(h))

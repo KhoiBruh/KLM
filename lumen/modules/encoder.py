@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from .common import Block, RMSNorm, RotaryEmbedding, sliding_causal_mask
+from .common import Block, RMSNorm, RotaryEmbedding, sliding_block_mask, sliding_causal_mask
 
 
 class ByteEncoder(nn.Module):
@@ -35,8 +35,9 @@ class ByteEncoder(nn.Module):
 		P = T // C
 		h = self.embed(x.long())
 		mask = sliding_causal_mask(T, self.cfg.local_window, x.device)
+		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, x.device) if self.cfg.use_flex_attention else None
 		for layer in self.layers:
-			h = layer(h, mask=mask)
+			h = layer(h, mask=mask, block_mask=bm)
 		h = self.norm(h)
 		# pooling restricted to bytes inside each patch
 		hp = h.view(B, C, P, -1)

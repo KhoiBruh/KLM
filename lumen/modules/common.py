@@ -4,6 +4,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 
 class RMSNorm(nn.Module):
@@ -73,7 +74,7 @@ class Attention(nn.Module):
 		B, L, _ = x.shape
 		return x.view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
 
-	def forward(self, x, ctx=None, mask=None, is_causal=False):
+	def forward(self, x, ctx=None, mask=None, is_causal=False, block_mask=None):
 		ctx = x if ctx is None else ctx
 		q = self._split(self.q(x))
 		k, v = self.kv(ctx).chunk(2, dim=-1)
@@ -83,10 +84,13 @@ class Attention(nn.Module):
 		if self.rope is not None:
 			q, k = self.rope(q), self.rope(k)
 
-		y = F.scaled_dot_product_attention(
-			q, k, v, attn_mask=mask,
-			is_causal=is_causal and mask is None
-		)
+		if block_mask is not None and torch.compiler.is_compiling():
+			y = flex_attention(q, k, v, block_mask=block_mask)
+		else:  # eager fallback: flex_attention uncompiled is slow, SDPA with bool mask is exact
+			y = F.scaled_dot_product_attention(
+				q, k, v, attn_mask=mask,
+				is_causal=is_causal and mask is None
+			)
 		B, H, L, Dh = y.shape
 		return self.o(y.transpose(1, 2).reshape(B, L, H * Dh))
 
@@ -114,10 +118,10 @@ class Block(nn.Module):
 		self.norm2 = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, ffn_mult)
 
-	def forward(self, x, mask=None, is_causal=False, ctx=None, ctx_mask=None):
-		x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal)
+	def forward(self, x, mask=None, is_causal=False, ctx=None, ctx_mask=None, block_mask=None, ctx_block_mask=None):
+		x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
 		if self.cross is not None:
-			x = x + self.cross(self.norm_c(x), ctx=ctx, mask=ctx_mask)
+			x = x + self.cross(self.norm_c(x), ctx=ctx, mask=ctx_mask, block_mask=ctx_block_mask)
 
 		return x + self.ffn(self.norm2(x))
 
@@ -149,3 +153,35 @@ def sliding_causal_mask(L: int, window: int, device) -> torch.Tensor:
 			_mask_cache.clear()
 		_mask_cache[key] = m
 	return m
+
+
+_block_mask_cache = {}
+
+
+def _cached_block_mask(key, make):
+	bm = _block_mask_cache.get(key)
+	if bm is None:
+		bm = make()
+		if len(_block_mask_cache) >= 16:
+			_block_mask_cache.clear()
+		_block_mask_cache[key] = bm
+	return bm
+
+
+def sliding_block_mask(B: int, H: int, L: int, window: int, device):
+	"""Flex BlockMask for sliding causal attention (same semantics as sliding_causal_mask)."""
+	def make():
+		def mask_mod(b, h, q, kv):
+			d = q - kv
+			return (d >= 0) & (d < window)
+		return create_block_mask(mask_mod, B, H, L, L, device=device)
+	return _cached_block_mask(("slide", B, H, L, window, str(device)), make)
+
+
+def patch_block_mask(B: int, H: int, T: int, C: int, patch_size: int, device):
+	"""Flex BlockMask for decoder cross-attention: query byte q attends ctx kv <= q // patch_size."""
+	def make():
+		def mask_mod(b, h, q, kv):
+			return kv <= q // patch_size
+		return create_block_mask(mask_mod, B, H, T, C, device=device)
+	return _cached_block_mask(("patch", B, H, T, C, patch_size, str(device)), make)
