@@ -31,4 +31,5 @@ weight_decay = 0.05
 lr_schedule = "wsd"
 cooldown_ratio = 0.4
 eval_every = 250
+compile = true  # needs Triton; on Windows train.py auto-selects MSVC cl.exe via CC (bundled tcc breaks on Python 3.15 headers)
 out_dir = "runs/nano"

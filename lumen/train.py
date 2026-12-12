@@ -5,6 +5,8 @@ import argparse
 import csv
 import json
 import math
+import os
+import shutil
 import time
 from pathlib import Path
 
@@ -74,6 +76,12 @@ def main():
 
 	model = build_model(mc).to(device)
 	model.set_grad_ckpt(tc.grad_ckpt)
+	if tc.compile and os.name == "nt" and "CC" not in os.environ:
+		# Bundled tcc cannot build against Python 3.15 headers; prefer MSVC cl.exe when present.
+		cl = shutil.which("cl")
+		if cl:
+			os.environ["CC"] = cl
+
 	fwd = torch.compile(model) if tc.compile else model
 	opts = build_optimizers(model, tc.learn_rate, tc.weight_decay)
 	ema = None
