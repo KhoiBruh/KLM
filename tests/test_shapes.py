@@ -27,10 +27,17 @@ def test_bad_length_rejected():
 		LumenModel(tiny_cfg())(torch.randint(0, 256, (1, 10)))
 
 
-@pytest.mark.parametrize("flag", ["use_static_memory", "use_context_memory", "use_router"])
+@pytest.mark.parametrize("flag", ["use_context_memory", "use_router"])
 def test_unimplemented_stages_fail_loudly(flag):
 	with pytest.raises(NotImplementedError):
 		LumenModel(tiny_cfg(**{flag: True}))
+
+
+def test_static_memory_forward():
+	m = LumenModel(tiny_cfg(use_static_memory=True))
+	y = m(torch.randint(0, 256, (2, 32)))
+	assert y.shape == (2, 32, 256)
+	assert m.core.static_memory.usage_stats()["selections"] > 0
 
 
 def test_param_and_flop_counts_positive():

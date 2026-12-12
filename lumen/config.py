@@ -36,6 +36,11 @@ class ModelConfig:
 	use_context_memory: bool = False
 	use_router: bool = False
 	memory_gate_init: float = 0.1
+	# Static memory (PKM, stage 2): per-head slots = pkm_subkeys^2, read topk by product-key search.
+	pkm_heads: int = 4
+	pkm_subkeys: int = 64
+	pkm_topk: int = 32
+	pkm_candidates: int = 16
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256

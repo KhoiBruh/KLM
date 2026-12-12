@@ -31,7 +31,7 @@ class LoopedCore(nn.Module):
 		self.static_memory = StaticMemory(cfg) if cfg.use_static_memory else None
 		self.context_memory = ContextMemory(cfg) if cfg.use_context_memory else None
 		self.router = HaltingRouter(cfg) if cfg.use_router else None
-		self.static_read_loops = {0, cfg.n_loops // 2}
+		self.static_read_loops = {cfg.n_loops // 2}
 		self.grad_ckpt = False
 
 	def _block(self, z):

@@ -122,6 +122,18 @@ def main():
 				f"{sample.decode('utf-8', errors='replace')!r}"
 			)
 
+			sm = getattr(model.core, "static_memory", None)
+			if sm is not None:
+				xv, _ = val_s.batch(device)  # eager recount batch (counts are skipped while compiling)
+				with torch.no_grad():
+					model(xv)
+				st = sm.usage_stats()
+				print(f"  [pkm] hit_frac {st['hit_frac']:.3f} kl {st['kl']:.3f} selections {st['selections']:.0f}")
+				if tb:
+					tb.add_scalar("pkm/hit_frac", st["hit_frac"], step)
+					tb.add_scalar("pkm/kl", st["kl"], step)
+				sm.reset_stats()
+
 			if tb:
 				tb.add_scalar("val/bpb", val, step)
 
