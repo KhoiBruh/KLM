@@ -124,7 +124,8 @@ def main():
 
 			sm = getattr(getattr(model, "core", None), "static_memory", None)
 			cm = getattr(getattr(model, "core", None), "context_memory", None)
-			if sm is not None or cm is not None:
+			rt = getattr(getattr(model, "core", None), "router", None)
+			if sm is not None or cm is not None or rt is not None:
 				xv, _ = val_s.batch(device)  # eager recount batch (stats are skipped while compiling)
 				with torch.no_grad():
 					model(xv)
@@ -145,6 +146,17 @@ def main():
 					if tb:
 						for k, v in cs.items():
 							tb.add_scalar(f"ctx/{k}", v, step)
+			if rt is not None:
+				rs = rt.health_stats()
+				if rs:
+					print(
+						f"  [mor] mean_depth {rs['mean_depth']:.3f}/{mc.n_loops} "
+						f"std {rs['std_depth']:.3f} p=[{rs['min_p']:.2f},{rs['max_p']:.2f}] "
+						f"aux {rs['aux_loss']:.4f}"
+					)
+					if tb:
+						for k, v in rs.items():
+							tb.add_scalar(f"mor/{k}", v, step)
 
 			if tb:
 				tb.add_scalar("val/bpb", val, step)
@@ -155,7 +167,13 @@ def main():
 		for _ in range(tc.grad_accum):
 			x, y = train_s.batch(device)
 			with amp_ctx():
-				loss, ce = lm_loss(fwd(x), y, tc.z_loss)
+				if mc.model_type == "lumen" and mc.use_router:
+					logits, aux = fwd(x, return_aux=True)
+					loss, ce = lm_loss(logits, y, tc.z_loss)
+					if aux is not None:
+						loss = loss + aux
+				else:
+					loss, ce = lm_loss(fwd(x), y, tc.z_loss)
 			(loss / tc.grad_accum).backward()
 
 		torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)

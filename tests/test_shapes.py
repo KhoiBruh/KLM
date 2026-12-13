@@ -27,10 +27,9 @@ def test_bad_length_rejected():
 		LumenModel(tiny_cfg())(torch.randint(0, 256, (1, 10)))
 
 
-@pytest.mark.parametrize("flag", ["use_router"])
-def test_unimplemented_stages_fail_loudly(flag):
+def test_unimplemented_stages_fail_loudly():
 	with pytest.raises(NotImplementedError):
-		LumenModel(tiny_cfg(**{flag: True}))
+		LumenModel(tiny_cfg(patcher="entropy"))
 
 
 def test_static_memory_forward():
@@ -46,6 +45,15 @@ def test_context_memory_forward():
 	assert y.shape == (2, 32, 256)
 	st = m.core.context_memory.health_stats()
 	assert st["state_norm"] > 0 and 0 < st["alpha_mean"] < 1 and 0 < st["beta_mean"] < 1
+
+
+def test_router_forward_and_aux():
+	m = LumenModel(tiny_cfg(use_router=True))
+	y, aux = m(torch.randint(0, 256, (2, 32)), return_aux=True)
+	assert y.shape == (2, 32, 256)
+	assert aux is not None and aux.ndim == 0 and aux.item() > 0
+	st = m.core.router.health_stats()
+	assert 0 < st["mean_depth"] < m.cfg.n_loops
 
 
 def test_flex_attention_forward():

@@ -1,4 +1,4 @@
-"""Stage 2 (StaticMemory/PKM) and stage 3 (ContextMemory/Fast Weights); stage 4 remains a stub."""
+"""Stage 2 (StaticMemory/PKM), stage 3 (ContextMemory/Fast Weights), and stage 4 (HaltingRouter/MoR)."""
 from __future__ import annotations
 
 import torch
@@ -220,11 +220,47 @@ class ContextMemory(nn.Module):
 
 
 class HaltingRouter(nn.Module):
-	"""Token-choice MoR halting router (stage 4). forward(z) -> p [B,C] in (0,1)."""
+	"""Token-choice MoR halting router (stage 4).
+
+	Per-concept causal score p_i^(r) = sigmoid(softcap(w^T RMSNorm(Z_i^(r)) + b)) in (0, 1).
+	No cross-sequence pooling or top-k, preserving strict patch-level causality.
+	"""
 
 	def __init__(self, cfg):
 		super().__init__()
-		raise NotImplementedError("HaltingRouter (MoR) is planned for stage 4")
+		self.norm = RMSNorm(cfg.d_core)
+		self.proj = nn.Linear(cfg.d_core, 1, bias=True)
+		nn.init.constant_(self.proj.bias, 1.0)  # sigmoid(1) ~ 0.73 initial execution prob
+		self.ponder_weight = cfg.router_ponder_weight
+		self.balance_weight = cfg.router_balance_weight
+		self.target_depth = cfg.router_target_depth if cfg.router_target_depth > 0 else 0.75 * cfg.n_loops
+		self.threshold = cfg.router_threshold
+		self._last_stats: dict[str, float] = {}
 
-	def forward(self, z):  # pragma: no cover
-		raise NotImplementedError
+	def forward(self, z: torch.Tensor) -> torch.Tensor:
+		logits = self.proj(self.norm(z)).squeeze(-1).float()  # [B, C]
+		logits = 4.0 * torch.tanh(logits / 4.0)  # prevent dead 0/1 saturation
+		return torch.sigmoid(logits)
+
+	def compute_aux_loss(self, ps: list[torch.Tensor]) -> torch.Tensor:
+		p_stack = torch.stack(ps, dim=0)  # [R, B, C]
+		depth = p_stack.sum(dim=0)  # [B, C]
+		mean_depth = depth.mean()
+		ponder = self.ponder_weight * mean_depth
+		balance = self.balance_weight * (mean_depth - self.target_depth).pow(2)
+		aux = ponder + balance
+
+		if not torch.compiler.is_compiling():
+			with torch.no_grad():
+				self._last_stats = dict(
+					mean_depth=float(mean_depth),
+					std_depth=float(depth.std()),
+					min_p=float(p_stack.min()),
+					max_p=float(p_stack.max()),
+					aux_loss=float(aux),
+				)
+
+		return aux
+
+	def health_stats(self) -> dict[str, float]:
+		return dict(self._last_stats)

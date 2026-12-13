@@ -46,6 +46,11 @@ class ModelConfig:
 	context_chunk_size: int = 64
 	context_heads: int = 0  # 0 = use n_heads_core
 	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
+	# MoR halting router (stage 4): per-concept dynamic loop depth
+	router_ponder_weight: float = 1e-3
+	router_balance_weight: float = 1e-2
+	router_target_depth: float = 0.0  # 0 = auto 0.75 * n_loops
+	router_threshold: float = 0.0  # 0 = soft routing in eval; >0 = hard early exit tau in eval/inference
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256

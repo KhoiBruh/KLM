@@ -96,18 +96,44 @@ class LoopedCore(nn.Module):
 
 		return self.out_norm(torch.cat(chunk_outs, dim=1))
 
-	def forward(self, h0: torch.Tensor) -> torch.Tensor:
+	def forward(self, h0: torch.Tensor, return_aux: bool = False):
 		h = h0
 		mask = sliding_causal_mask(h0.shape[1], self.core_window, h0.device) if self.core_window > 0 else None
+		ps = [] if self.router is not None else None
+		hard_exit = (self.router is not None) and (not self.training) and (self.router.threshold > 0.0)
+		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
+
 		for r in range(self.cfg.n_loops):
 			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
 			if self.static_memory is not None and r in self.static_read_loops:
 				z = self.static_memory(z)
 			if self.context_memory is not None:
 				z = self.context_memory(z)
-			if self.grad_ckpt and self.training:
-				h = checkpoint(self._block, z, mask, use_reentrant=False)
-			else:
-				h = self._block(z, mask)
 
-		return self.out_norm(h)
+			p = None
+			if self.router is not None:
+				p = self.router(z)
+				if hard_exit:
+					active = active & (p >= self.router.threshold)
+					ps.append(active.float())
+				else:
+					ps.append(p)
+
+			if self.grad_ckpt and self.training:
+				h_new = checkpoint(self._block, z, mask, use_reentrant=False)
+			else:
+				h_new = self._block(z, mask)
+
+			if self.router is not None:
+				if hard_exit:
+					h = torch.where(active.unsqueeze(-1), h_new, h)
+				else:
+					h = h + p.unsqueeze(-1).to(h.dtype) * (h_new - h)
+			else:
+				h = h_new
+
+		out = self.out_norm(h)
+		aux = self.router.compute_aux_loss(ps) if self.router is not None else None
+		if return_aux:
+			return out, aux
+		return out

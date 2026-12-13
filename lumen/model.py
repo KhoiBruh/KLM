@@ -39,10 +39,13 @@ class LumenModel(nn.Module):
 	def set_grad_ckpt(self, on: bool):
 		self.core.grad_ckpt = on
 
-	def forward(self, x: torch.Tensor) -> torch.Tensor:
+	def forward(self, x: torch.Tensor, return_aux: bool = False):
 		"""x [B,T] with T % patch_size == 0. logits[:, t] predicts x[:, t+1]."""
 		T = x.shape[1]
 		h_bytes, h0 = self.encoder(x, self.patcher)
+		if return_aux:
+			h, aux = self.core(h0, return_aux=True)
+			return self.decoder(h_bytes, h, self.patcher.patch_ids(T, x.device)), aux
 		h = self.core(h0)
 		return self.decoder(h_bytes, h, self.patcher.patch_ids(T, x.device))
 
