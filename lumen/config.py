@@ -42,6 +42,10 @@ class ModelConfig:
 	pkm_subkeys: int = 64
 	pkm_topk: int = 32
 	pkm_candidates: int = 16
+	# Contextual memory (Fast Weights / Gated DeltaNet, stage 3)
+	context_chunk_size: int = 64
+	context_heads: int = 0  # 0 = use n_heads_core
+	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256

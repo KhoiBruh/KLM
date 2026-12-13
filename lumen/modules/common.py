@@ -39,13 +39,13 @@ class RotaryEmbedding(nn.Module):
 		self.register_buffer("cos", freqs.cos(), persistent=False)
 		self.register_buffer("sin", freqs.sin(), persistent=False)
 
-	def forward(self, x):  # x: [B, H, L, Dh]
+	def forward(self, x, offset: int = 0):  # x: [B, H, L, Dh]
 		L = x.shape[-2]
-		if L > self.cos.shape[0]:
-			raise ValueError(f"sequence length {L} > rope max_len {self.cos.shape[0]}")
+		if offset + L > self.cos.shape[0]:
+			raise ValueError(f"sequence length {offset + L} > rope max_len {self.cos.shape[0]}")
 
-		cos = self.cos[:L].to(x.dtype)
-		sin = self.sin[:L].to(x.dtype)
+		cos = self.cos[offset : offset + L].to(x.dtype)
+		sin = self.sin[offset : offset + L].to(x.dtype)
 		x1, x2 = x[..., ::2], x[..., 1::2]
 		out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
 		return out.flatten(-2)
@@ -74,7 +74,10 @@ class Attention(nn.Module):
 		B, L, _ = x.shape
 		return x.view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
 
-	def forward(self, x, ctx=None, mask=None, is_causal=False, block_mask=None):
+	def forward(
+		self, x, ctx=None, mask=None, is_causal=False, block_mask=None,
+		kv_cache=None, pos_offset: int = 0, return_kv: bool = False
+	):
 		ctx = x if ctx is None else ctx
 		q = self._split(self.q(x))
 		k, v = self.kv(ctx).chunk(2, dim=-1)
@@ -82,7 +85,13 @@ class Attention(nn.Module):
 		if self.q_norm is not None:
 			q, k = self.q_norm(q), self.k_norm(k)
 		if self.rope is not None:
-			q, k = self.rope(q), self.rope(k)
+			q = self.rope(q, offset=pos_offset)
+			k = self.rope(k, offset=pos_offset)
+
+		if kv_cache is not None:
+			k_prev, v_prev = kv_cache
+			k = torch.cat((k_prev, k), dim=2)
+			v = torch.cat((v_prev, v), dim=2)
 
 		if block_mask is not None and torch.compiler.is_compiling():
 			y = flex_attention(q, k, v, block_mask=block_mask)
@@ -92,7 +101,10 @@ class Attention(nn.Module):
 				is_causal=is_causal and mask is None
 			)
 		B, H, L, Dh = y.shape
-		return self.o(y.transpose(1, 2).reshape(B, L, H * Dh))
+		out = self.o(y.transpose(1, 2).reshape(B, L, H * Dh))
+		if return_kv:
+			return out, (k, v)
+		return out
 
 
 class Block(nn.Module):
@@ -118,12 +130,25 @@ class Block(nn.Module):
 		self.norm2 = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, ffn_mult)
 
-	def forward(self, x, mask=None, is_causal=False, ctx=None, ctx_mask=None, block_mask=None, ctx_block_mask=None):
-		x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
+	def forward(
+		self, x, mask=None, is_causal=False, ctx=None, ctx_mask=None, block_mask=None, ctx_block_mask=None,
+		kv_cache=None, pos_offset: int = 0, return_kv: bool = False
+	):
+		if return_kv:
+			attn_out, new_kv = self.attn(
+				self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask,
+				kv_cache=kv_cache, pos_offset=pos_offset, return_kv=True
+			)
+			x = x + attn_out
+		else:
+			x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
 		if self.cross is not None:
 			x = x + self.cross(self.norm_c(x), ctx=ctx, mask=ctx_mask, block_mask=ctx_block_mask)
 
-		return x + self.ffn(self.norm2(x))
+		x = x + self.ffn(self.norm2(x))
+		if return_kv:
+			return x, new_kv
+		return x
 
 
 class GatedResidual(nn.Module):
@@ -150,6 +175,23 @@ def sliding_causal_mask(L: int, window: int, device) -> torch.Tensor:
 		d = i[:, None] - i[None, :]
 		m = (d >= 0) & (d < window)
 		if len(_mask_cache) >= 16:
+			_mask_cache.clear()
+		_mask_cache[key] = m
+	return m
+
+
+def chunk_causal_mask(
+	q_len: int, kv_len: int, q_offset: int, kv_offset: int, window: int, device
+) -> torch.Tensor:
+	"""Boolean mask [q_len, kv_len] for chunked causal attention with optional sliding window."""
+	key = ("chunk", q_len, kv_len, q_offset, kv_offset, window, str(device))
+	m = _mask_cache.get(key)
+	if m is None:
+		q_pos = torch.arange(q_offset, q_offset + q_len, device=device)[:, None]
+		kv_pos = torch.arange(kv_offset, kv_offset + kv_len, device=device)[None, :]
+		d = q_pos - kv_pos
+		m = (d >= 0) & (d < window) if window > 0 else (d >= 0)
+		if len(_mask_cache) >= 64:
 			_mask_cache.clear()
 		_mask_cache[key] = m
 	return m

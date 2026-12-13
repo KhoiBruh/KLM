@@ -1,4 +1,4 @@
-"""Stage 2 implemented (StaticMemory/PKM); stage 3-4 modules remain stubs."""
+"""Stage 2 (StaticMemory/PKM) and stage 3 (ContextMemory/Fast Weights); stage 4 remains a stub."""
 from __future__ import annotations
 
 import torch
@@ -74,19 +74,87 @@ class StaticMemory(nn.Module):
 class ContextMemory(nn.Module):
 	"""Chunk-wise Gated DeltaNet fast weights (stage 3).
 
-	read(z [B,C,D]) -> z  (chunk j reads state after chunks < j)
-	write(h [B,C,D])      (delta-rule update after loop R)
+	Maintains a per-head linear fast-weight matrix W_fast [B, H, dh, dh].
+	- read(z [B, Lc, D], state) -> z with gated residual (chunk j reads W_fast^(j-1)).
+	- write(h [B, Lc, D], state) -> W_fast^(j) via exact chunk-parallel WY/UT delta rule
+	  with learned chunk decay alpha_j in (0, 1) and per-concept strength beta_t in (0, 1).
 	"""
 
 	def __init__(self, cfg):
 		super().__init__()
-		raise NotImplementedError("ContextMemory (fast weights) is planned for stage 3")
+		d = cfg.d_core
+		h = cfg.context_heads or cfg.n_heads_core
+		assert d % h == 0
+		self.h = h
+		self.dh = d // h
+		self.chunk_size = cfg.context_chunk_size
+		assert self.chunk_size > 0
 
-	def read(self, z):  # pragma: no cover
-		raise NotImplementedError
+		# 2D projections -> Muon; decay/strength/gate -> AdamW (see lumen/optim.py).
+		self.write_norm = RMSNorm(d)
+		self.w_q = nn.Linear(d, d, bias=False)
+		self.w_k = nn.Linear(d, d, bias=False)
+		self.w_v = nn.Linear(d, d, bias=False)
+		self.w_o = nn.Linear(d, d, bias=False)
+		self.decay_proj = nn.Linear(d, h, bias=True)
+		self.strength_proj = nn.Linear(d, h, bias=True)
+		nn.init.constant_(self.decay_proj.bias, 2.0)  # sigmoid(2) ~ 0.88 retention
+		nn.init.constant_(self.strength_proj.bias, -1.0)  # sigmoid(-1) ~ 0.27 write strength
+		self.gated = GatedResidual(d, init=cfg.memory_gate_init)
 
-	def write(self, h):  # pragma: no cover
-		raise NotImplementedError
+		# Lightweight health stats (updated outside torch.compile).
+		self._last_stats: dict[str, float] = {}
+
+	def init_state(self, batch_size: int, device, dtype=torch.float32) -> torch.Tensor:
+		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=torch.float32)
+
+	def read(self, z: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+		B, Lc, D = z.shape
+		q = self.w_q(z).view(B, Lc, self.h, self.dh).transpose(1, 2).float()
+		q = F.normalize(q, p=2, dim=-1, eps=1e-6)
+		y = torch.matmul(q, state.float())  # [B, H, Lc, dh]
+		out = self.w_o(y.transpose(1, 2).reshape(B, Lc, D).to(z.dtype))
+		return self.gated(z, out)
+
+	def write(self, h: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+		B, Lc, _ = h.shape
+		hn = self.write_norm(h)
+		k = self.w_k(hn).view(B, Lc, self.h, self.dh).transpose(1, 2).float()
+		k = F.normalize(k, p=2, dim=-1, eps=1e-6)
+		v = self.w_v(hn).view(B, Lc, self.h, self.dh).transpose(1, 2).float()
+		v = F.rms_norm(v, (self.dh,), eps=1e-6)
+
+		# Soft-capped logits in [-4, 4] prevent sigmoid saturation / head collapse.
+		alpha_logits = 4.0 * torch.tanh(self.decay_proj(hn.mean(dim=1)).float() / 4.0)
+		beta_logits = 4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)
+		alpha = torch.sigmoid(alpha_logits)  # [B, H]
+		beta = torch.sigmoid(beta_logits).transpose(1, 2)  # [B, H, Lc]
+
+		# Exact chunk-parallel WY/UT form of sequential delta updates:
+		#   S_0 = alpha_j * state
+		#   S_t = S_{t-1} + beta_t * k_t (v_t - S_{t-1}^T k_t)^T
+		# => (I + tril(diag(beta) K K^T, -1)) U = beta * (V - K S_0),  S_new = S_0 + K^T U
+		s0 = state.float() * alpha[:, :, None, None]
+		kk = torch.matmul(k, k.transpose(-1, -2))  # [B, H, Lc, Lc]
+		eye = torch.eye(Lc, device=h.device, dtype=torch.float32)
+		M = eye + torch.tril(beta.unsqueeze(-1) * kk, diagonal=-1)
+		rhs = beta.unsqueeze(-1) * (v - torch.matmul(k, s0))  # [B, H, Lc, dh]
+		u_eff = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
+		s_new = s0 + torch.matmul(k.transpose(-1, -2), u_eff)
+
+		if not torch.compiler.is_compiling():
+			with torch.no_grad():
+				self._last_stats = dict(
+					state_norm=float(s_new.norm(dim=(-2, -1)).mean()),
+					alpha_mean=float(alpha.mean()),
+					beta_mean=float(beta.mean()),
+					gate_rms=float(self.gated.gate.float().pow(2).mean().sqrt()),
+				)
+
+		return s_new
+
+	def health_stats(self) -> dict[str, float]:
+		return dict(self._last_stats)
 
 
 class HaltingRouter(nn.Module):

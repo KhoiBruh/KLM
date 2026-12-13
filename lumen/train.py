@@ -123,16 +123,28 @@ def main():
 			)
 
 			sm = getattr(getattr(model, "core", None), "static_memory", None)
-			if sm is not None:
-				xv, _ = val_s.batch(device)  # eager recount batch (counts are skipped while compiling)
+			cm = getattr(getattr(model, "core", None), "context_memory", None)
+			if sm is not None or cm is not None:
+				xv, _ = val_s.batch(device)  # eager recount batch (stats are skipped while compiling)
 				with torch.no_grad():
 					model(xv)
+			if sm is not None:
 				st = sm.usage_stats()
 				print(f"  [pkm] hit_frac {st['hit_frac']:.3f} kl {st['kl']:.3f} selections {st['selections']:.0f}")
 				if tb:
 					tb.add_scalar("pkm/hit_frac", st["hit_frac"], step)
 					tb.add_scalar("pkm/kl", st["kl"], step)
 				sm.reset_stats()
+			if cm is not None:
+				cs = cm.health_stats()
+				if cs:
+					print(
+						f"  [ctx] state_norm {cs['state_norm']:.3f} alpha {cs['alpha_mean']:.3f} "
+						f"beta {cs['beta_mean']:.3f} gate_rms {cs['gate_rms']:.3f}"
+					)
+					if tb:
+						for k, v in cs.items():
+							tb.add_scalar(f"ctx/{k}", v, step)
 
 			if tb:
 				tb.add_scalar("val/bpb", val, step)
