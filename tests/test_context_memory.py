@@ -37,6 +37,25 @@ def test_wy_write_matches_sequential_delta_rule():
 	assert torch.allclose(s_wy, s_seq, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("C", [16, 10])
+def test_batched_forward_matches_chunk_by_chunk_read_write(C):
+	"""Batched chunk-parallel forward(z) must match sequential chunk read+write exactly."""
+	cfg = tiny_cfg(use_context_memory=True, context_chunk_size=4)
+	cm = ContextMemory(cfg).eval()
+	z = torch.randn(2, C, cfg.d_core)
+	with torch.no_grad():
+		y_batched = cm(z)
+		state = cm.init_state(2, z.device)
+		outs = []
+		for start in range(0, C, 4):
+			zc = z[:, start : min(start + 4, C)]
+			outs.append(cm.read(zc, state))
+			if start + 4 < C:
+				state = cm.write(zc, state)
+		y_seq = torch.cat(outs, dim=1)
+	assert torch.allclose(y_batched, y_seq, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("core_window", [0, 6])
 def test_chunked_kv_cache_matches_unchunked_core(core_window):
 	"""With context gate=0, chunked LoopedCore must match unchunked LoopedCore exactly."""

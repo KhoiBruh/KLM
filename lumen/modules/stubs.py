@@ -153,6 +153,68 @@ class ContextMemory(nn.Module):
 
 		return s_new
 
+	def forward(self, z: torch.Tensor) -> torch.Tensor:
+		"""Batched chunk-parallel Gated DeltaNet over full concept sequence [B, C, D].
+
+		Precomputes WY/UT factors (U_wy, W_wy) for all M-1 write chunks in a single
+		batched triangular solve, then runs a tiny M-step state recurrence.
+		Chunk j reads only state^(j-1) (strictly causal: previous chunks only).
+		"""
+		B, C, D = z.shape
+		Lc = self.chunk_size
+		pad = (-C) % Lc
+		z_pad = F.pad(z, (0, 0, 0, pad)) if pad else z
+		M = z_pad.shape[1] // Lc
+
+		q = self.w_q(z_pad).view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4).float()
+		q = F.normalize(q, p=2, dim=-1, eps=1e-6)  # [B, M, H, Lc, dh]
+
+		state = self.init_state(B, z.device)
+		if M == 1:
+			y = torch.matmul(q[:, 0], state).transpose(1, 2).reshape(B, Lc, D)[:, :C].to(z.dtype)
+			return self.gated(z, self.w_o(y))
+
+		# Precompute WY factors for all M_w = M - 1 writing chunks in one batched pass.
+		Mw = M - 1
+		hn = self.write_norm(z_pad[:, : Mw * Lc])
+		k = self.w_k(hn).view(B, Mw, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4).float()
+		k = F.normalize(k, p=2, dim=-1, eps=1e-6)
+		v = self.w_v(hn).view(B, Mw, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4).float()
+		v = F.rms_norm(v, (self.dh,), eps=1e-6)
+
+		hn_chunks = hn.view(B, Mw, Lc, D)
+		alpha_logits = 4.0 * torch.tanh(self.decay_proj(hn_chunks.mean(dim=2)).float() / 4.0)
+		beta_logits = 4.0 * torch.tanh(self.strength_proj(hn_chunks).float() / 4.0)
+		alpha = torch.sigmoid(alpha_logits)  # [B, Mw, H]
+		beta = torch.sigmoid(beta_logits).permute(0, 1, 3, 2)  # [B, Mw, H, Lc]
+
+		kk = torch.matmul(k, k.transpose(-1, -2))  # [B, Mw, H, Lc, Lc]
+		eye = torch.eye(Lc, device=z.device, dtype=torch.float32)
+		M_tri = eye + torch.tril(beta.unsqueeze(-1) * kk, diagonal=-1)
+		rhs = torch.cat((beta.unsqueeze(-1) * v, beta.unsqueeze(-1) * k), dim=-1)  # [B, Mw, H, Lc, 2*dh]
+		wy = torch.linalg.solve_triangular(M_tri, rhs, upper=False, unitriangular=True)
+		u_wy, w_wy = wy.chunk(2, dim=-1)
+
+		outs = []
+		for j in range(M):
+			outs.append(torch.matmul(q[:, j], state))  # [B, H, Lc, dh]
+			if j < Mw:
+				s0 = state * alpha[:, j, :, None, None]
+				u_eff = u_wy[:, j] - torch.matmul(w_wy[:, j], s0)
+				state = s0 + torch.matmul(k[:, j].transpose(-1, -2), u_eff)
+
+		if not torch.compiler.is_compiling():
+			with torch.no_grad():
+				self._last_stats = dict(
+					state_norm=float(state.norm(dim=(-2, -1)).mean()),
+					alpha_mean=float(alpha.mean()),
+					beta_mean=float(beta.mean()),
+					gate_rms=float(self.gated.gate.float().pow(2).mean().sqrt()),
+				)
+
+		y = torch.stack(outs, dim=1).permute(0, 1, 3, 2, 4).reshape(B, M * Lc, D)[:, :C].to(z.dtype)
+		return self.gated(z, self.w_o(y))
+
 	def health_stats(self) -> dict[str, float]:
 		return dict(self._last_stats)
 

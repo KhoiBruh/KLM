@@ -97,15 +97,14 @@ class LoopedCore(nn.Module):
 		return self.out_norm(torch.cat(chunk_outs, dim=1))
 
 	def forward(self, h0: torch.Tensor) -> torch.Tensor:
-		if self.context_memory is not None:
-			return self._forward_chunked(h0)
-
 		h = h0
 		mask = sliding_causal_mask(h0.shape[1], self.core_window, h0.device) if self.core_window > 0 else None
 		for r in range(self.cfg.n_loops):
 			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
 			if self.static_memory is not None and r in self.static_read_loops:
 				z = self.static_memory(z)
+			if self.context_memory is not None:
+				z = self.context_memory(z)
 			if self.grad_ckpt and self.training:
 				h = checkpoint(self._block, z, mask, use_reentrant=False)
 			else:
