@@ -14,9 +14,10 @@ class LoopedCore(nn.Module):
 		super().__init__()
 		self.cfg = cfg
 		d = cfg.d_core
+		rope_max = cfg.max_seq_len + 1 if cfg.patcher == "entropy" else cfg.max_seq_len // cfg.patch_size + 1
 		rope = RotaryEmbedding(
 			d // cfg.n_heads_core,
-			cfg.max_seq_len // cfg.patch_size + 1,
+			rope_max,
 			cfg.rope_base
 		)
 		self.layers = nn.ModuleList(

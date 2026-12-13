@@ -17,9 +17,9 @@ from .modules.patching import build_patcher
 
 def _init_weights(module: nn.Module):
 	for m in module.modules():
-		if isinstance(m, nn.Linear):
+		if isinstance(m, nn.Linear) and m.weight.requires_grad:
 			nn.init.normal_(m.weight, std=m.in_features ** -0.5)
-		elif isinstance(m, nn.Embedding) and m.weight.shape[0] == 256:
+		elif isinstance(m, nn.Embedding) and m.weight.requires_grad and m.weight.shape[0] == 256:
 			nn.init.normal_(m.weight, std=m.weight.shape[1] ** -0.5)
 
 
@@ -40,14 +40,14 @@ class LumenModel(nn.Module):
 		self.core.grad_ckpt = on
 
 	def forward(self, x: torch.Tensor, return_aux: bool = False):
-		"""x [B,T] with T % patch_size == 0. logits[:, t] predicts x[:, t+1]."""
-		T = x.shape[1]
-		h_bytes, h0 = self.encoder(x, self.patcher)
+		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
+		patch_ids = self.patcher.patch_ids(x)
+		h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
 		if return_aux:
 			h, aux = self.core(h0, return_aux=True)
-			return self.decoder(h_bytes, h, self.patcher.patch_ids(T, x.device)), aux
+			return self.decoder(h_bytes, h, patch_ids), aux
 		h = self.core(h0)
-		return self.decoder(h_bytes, h, self.patcher.patch_ids(T, x.device))
+		return self.decoder(h_bytes, h, patch_ids)
 
 
 class BaselineModel(nn.Module):
@@ -107,7 +107,7 @@ def bpb(ce_nats: float) -> float:
 
 
 def count_params(model: nn.Module) -> int:
-	return sum(p.numel() for p in model.parameters())
+	return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
 def flops_per_byte(model: nn.Module) -> float:

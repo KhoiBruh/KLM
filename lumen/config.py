@@ -17,8 +17,14 @@ class ModelConfig:
 	enc_layers: int = 2
 	dec_layers: int = 2
 	local_window: int = 512  # causal sliding window over bytes
-	patcher: str = "fixed"  # "fixed" | "entropy" (stub)
+	patcher: str = "fixed"  # "fixed" | "entropy"
 	patch_size: int = 4
+	# Entropy patcher (stage 5, BLT-style): split when H(x_t | x_<t) > threshold (bits)
+	entropy_threshold: float = 2.0
+	entropy_delta: float = 0.0  # optional jump H_t - H_{t-1} > delta (bits); 0 = off
+	max_patch_size: int = 16
+	entropy_model_config: str = ""  # TOML path for frozen byte LM; "" = tiny built-in LM
+	entropy_model_ckpt: str = ""  # safetensors checkpoint for frozen byte LM
 	pooler: str = "attn"  # "attn" (weighted pool) | "flatten" (concat+linear, fixed patches only)
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)

@@ -27,9 +27,12 @@ def test_bad_length_rejected():
 		LumenModel(tiny_cfg())(torch.randint(0, 256, (1, 10)))
 
 
-def test_unimplemented_stages_fail_loudly():
-	with pytest.raises(NotImplementedError):
-		LumenModel(tiny_cfg(patcher="entropy"))
+def test_entropy_patcher_forward():
+	m = LumenModel(tiny_cfg(patcher="entropy", entropy_threshold=7.9, max_patch_size=6))
+	y = m(torch.randint(0, 256, (2, 31)))  # arbitrary non-multiple length
+	assert y.shape == (2, 31, 256)
+	st = m.patcher.health_stats()
+	assert 1.0 <= st["avg_patch_len"] <= 6.0
 
 
 def test_static_memory_forward():

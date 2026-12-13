@@ -125,10 +125,22 @@ def main():
 			sm = getattr(getattr(model, "core", None), "static_memory", None)
 			cm = getattr(getattr(model, "core", None), "context_memory", None)
 			rt = getattr(getattr(model, "core", None), "router", None)
-			if sm is not None or cm is not None or rt is not None:
+			pt = getattr(model, "patcher", None)
+			has_pt_stats = pt is not None and hasattr(pt, "health_stats")
+			if sm is not None or cm is not None or rt is not None or has_pt_stats:
 				xv, _ = val_s.batch(device)  # eager recount batch (stats are skipped while compiling)
 				with torch.no_grad():
 					model(xv)
+			if has_pt_stats:
+				ps = pt.health_stats()
+				if ps:
+					print(
+						f"  [patch] avg_len {ps['avg_patch_len']:.2f} "
+						f"max_C {ps['max_concepts']:.0f} ent {ps['entropy_mean']:.2f}b"
+					)
+					if tb:
+						for k, v in ps.items():
+							tb.add_scalar(f"patch/{k}", v, step)
 			if sm is not None:
 				st = sm.usage_stats()
 				print(f"  [pkm] hit_frac {st['hit_frac']:.3f} kl {st['kl']:.3f} selections {st['selections']:.0f}")

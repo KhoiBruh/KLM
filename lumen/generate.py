@@ -8,7 +8,7 @@ import torch
 def next_byte_logits(model, ctx: torch.Tensor) -> torch.Tensor:
 	"""ctx [B, L] -> logits for byte L, shape [B, 256]."""
 	cfg = model.cfg
-	P = cfg.patch_size if cfg.model_type == "lumen" else 1
+	P = cfg.patch_size if (cfg.model_type == "lumen" and cfg.patcher == "fixed") else 1
 	max_len = cfg.max_seq_len
 	if ctx.shape[1] > max_len:
 		ctx = ctx[:, -max_len:]

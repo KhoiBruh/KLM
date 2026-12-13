@@ -1,13 +1,18 @@
-"""Byte -> patch segmentation."""
+"""Byte -> patch segmentation (fixed and BLT-style causal entropy patching)."""
 from __future__ import annotations
 
+import math
+
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 
-class FixedPatcher:
+class FixedPatcher(nn.Module):
 	"""Fixed-size patches (stage 1-2). Trivially causal."""
 
 	def __init__(self, patch_size: int):
+		super().__init__()
 		self.P = patch_size
 
 	def num_patches(self, T: int) -> int:
@@ -15,17 +20,106 @@ class FixedPatcher:
 			raise ValueError(f"T={T} must be a multiple of patch_size={self.P}")
 		return T // self.P
 
-	def patch_ids(self, T: int, device) -> torch.Tensor:
+	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
 		"""Patch index of every byte position, shape [T]."""
+		T = x.shape[1]
 		self.num_patches(T)
-		return torch.arange(T, device=device) // self.P
+		return torch.arange(T, device=x.device) // self.P
 
 
-class EntropyPatcher:
-	"""BLT-style entropy boundaries (stage 5). Not implemented yet."""
+class EntropyPatcher(nn.Module):
+	"""BLT-style causal entropy boundary patcher (stage 5).
 
-	def __init__(self, *args, **kwargs):
-		raise NotImplementedError("EntropyPatcher is planned for stage 5")
+	Uses a frozen causal byte LM to compute predictive entropy H(x_t | x_<t) in bits.
+	A new patch starts at byte t >= 1 when:
+	  - H_t > entropy_threshold, OR
+	  - entropy_delta > 0 and (H_t - H_{t-1}) > entropy_delta, OR
+	  - current patch length reaches max_patch_size.
+	Because H_t depends strictly on x_{<t}, patch_ids[:, :t+1] is invariant to x_{>=t}.
+	"""
+
+	def __init__(self, cfg):
+		super().__init__()
+		self.threshold = float(cfg.entropy_threshold)
+		self.delta = float(cfg.entropy_delta)
+		self.max_patch_size = int(cfg.max_patch_size)
+		assert self.max_patch_size >= 1
+
+		self.ent_lm = self._build_entropy_lm(cfg)
+		for p in self.ent_lm.parameters():
+			p.requires_grad_(False)
+		self.ent_lm.eval()
+		self._last_stats: dict[str, float] = {}
+
+	@staticmethod
+	def _build_entropy_lm(cfg):
+		from ..config import ModelConfig, load_config
+		from ..model import BaselineModel
+
+		if cfg.entropy_model_config:
+			ent_cfg = load_config(cfg.entropy_model_config).model
+			if ent_cfg.max_seq_len < cfg.max_seq_len:
+				ent_cfg.max_seq_len = cfg.max_seq_len
+		else:
+			ent_cfg = ModelConfig(
+				model_type="baseline",
+				d_model=32, n_layers=1, n_heads=2,
+				max_seq_len=cfg.max_seq_len,
+			)
+		ent_lm = BaselineModel(ent_cfg)
+		if cfg.entropy_model_ckpt:
+			from safetensors.torch import load_model
+			load_model(ent_lm, cfg.entropy_model_ckpt, strict=True)
+		return ent_lm
+
+	def train(self, mode: bool = True):
+		super().train(mode)
+		self.ent_lm.eval()
+		return self
+
+	@torch.compiler.disable
+	@torch.no_grad()
+	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
+		"""Compute strictly causal per-sample patch_ids of shape [B, T]."""
+		B, T = x.shape
+		device = x.device
+		if T == 1:
+			return torch.zeros(B, 1, device=device, dtype=torch.long)
+
+		# ent_lm(x)[:, s] predicts x[:, s+1] using x[:, :s+1] => H_t uses logits[:, t-1].
+		logits = self.ent_lm(x).float()
+		log_p = F.log_softmax(logits[:, :-1], dim=-1)  # [B, T-1, 256]
+		H = -(log_p.exp() * log_p).sum(dim=-1) / math.log(2.0)  # [B, T-1] in bits
+
+		trig = H > self.threshold  # [B, T-1] for t = 1..T-1
+		if self.delta > 0.0 and T > 2:
+			jump = (H[:, 1:] - H[:, :-1]) > self.delta
+			trig[:, 1:] = trig[:, 1:] | jump
+
+		# Enforce max_patch_size strictly causally in O(1) GPU ops via cummax.
+		base_start = torch.zeros(B, T, device=device, dtype=torch.bool)
+		base_start[:, 0] = True
+		base_start[:, 1:] = trig
+		max_p = self.max_patch_size
+		if max_p >= T:
+			is_start = base_start
+		else:
+			idx = torch.arange(T, device=device)[None, :].expand(B, T)
+			last_trig = torch.where(base_start, idx, 0).cummax(dim=1).values
+			dist = idx - last_trig
+			is_start = base_start | ((dist > 0) & (dist % max_p == 0))
+
+		pids = is_start.long().cumsum(dim=1) - 1  # [B, T], 0-indexed
+
+		self._last_stats = dict(
+			avg_patch_len=float(T / (pids[:, -1].float().mean().item() + 1.0)),
+			max_concepts=float(pids.max().item() + 1),
+			entropy_mean=float(H.mean().item()),
+		)
+		return pids
+
+	def health_stats(self) -> dict[str, float]:
+		return dict(self._last_stats)
 
 
 def build_patcher(cfg):
