@@ -1,0 +1,52 @@
+# LUMEN nano + Stage 3 (ContextMemory) + Stage 4 (MoR Router) + Stage 5 (BLT Entropy Patcher).
+# Uses frozen baseline_nano_matched byte LM for causal entropy boundaries (thr=2.8b -> ~4.1 B/patch).
+# Directly comparable to configs/nano_mor.toml (fixed P=4) and configs/baseline_nano_matched.toml.
+[model]
+model_type = "lumen"
+d_lang = 160
+n_heads_lang = 4
+enc_layers = 3
+dec_layers = 3
+local_window = 512
+patcher = "entropy"
+patch_size = 4
+entropy_threshold = 2.8
+entropy_delta = 0.0
+max_patch_size = 16
+entropy_max_concepts = 768
+entropy_model_config = "configs/baseline_nano_matched.toml"
+entropy_model_ckpt = "runs/baseline_nano_matched/model.safetensors"
+pooler = "attn"
+use_qk_norm = true
+use_flex_attention = true
+d_core = 192
+n_heads_core = 4
+core_layers = 2
+n_loops = 4
+use_context_memory = true
+context_chunk_size = 64
+memory_gate_init = 0.1
+use_router = true
+router_ponder_weight = 1e-3
+router_balance_weight = 1e-2
+router_target_depth = 3.0
+max_seq_len = 2048
+
+[train]
+dataset = "fineweb-edu"
+train_bytes = 200_000_000
+val_bytes = 2_000_000
+seq_len = 2048
+batch_size = 8
+grad_accum = 2
+steps = 3000
+warmup = 200
+learn_rate = 3e-3
+weight_decay = 0.05
+lr_schedule = "wsd"
+cooldown_ratio = 0.4
+grad_ckpt = true
+compile = true
+eval_every = 250
+eval_batches = 50
+out_dir = "runs/nano_blt"

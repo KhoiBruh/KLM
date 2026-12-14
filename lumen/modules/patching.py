@@ -43,6 +43,7 @@ class EntropyPatcher(nn.Module):
 		self.threshold = float(cfg.entropy_threshold)
 		self.delta = float(cfg.entropy_delta)
 		self.max_patch_size = int(cfg.max_patch_size)
+		self.max_concepts = int(cfg.entropy_max_concepts)
 		assert self.max_patch_size >= 1
 
 		self.ent_lm = self._build_entropy_lm(cfg)
@@ -110,6 +111,8 @@ class EntropyPatcher(nn.Module):
 			is_start = base_start | ((dist > 0) & (dist % max_p == 0))
 
 		pids = is_start.long().cumsum(dim=1) - 1  # [B, T], 0-indexed
+		if self.max_concepts > 0:
+			pids = pids.clamp(max=self.max_concepts - 1)
 
 		self._last_stats = dict(
 			avg_patch_len=float(T / (pids[:, -1].float().mean().item() + 1.0)),

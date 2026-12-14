@@ -55,7 +55,10 @@ class ByteEncoder(nn.Module):
 		# Variable-length patches (stage 5 entropy patcher): segmented softmax pooling over [B, T].
 		if self.pooler == "flatten":
 			raise ValueError("pooler='flatten' only supports fixed patches")
-		C = int(patch_ids.max().item()) + 1
+		if self.cfg.entropy_max_concepts > 0:
+			C = min(T, self.cfg.entropy_max_concepts)
+		else:
+			C = int(patch_ids.max().item()) + 1
 		scores = (h @ self.pool_query).float() * (h.shape[-1] ** -0.5)  # [B, T]
 		flat_idx = (patch_ids + (torch.arange(B, device=h.device) * C)[:, None]).reshape(-1)
 		max_s = torch.full((B * C,), -1e9, device=h.device, dtype=torch.float32)

@@ -23,6 +23,7 @@ class ModelConfig:
 	entropy_threshold: float = 2.0
 	entropy_delta: float = 0.0  # optional jump H_t - H_{t-1} > delta (bits); 0 = off
 	max_patch_size: int = 16
+	entropy_max_concepts: int = 0  # >0: fixed concept buffer C for single-graph torch.compile (0 = dynamic)
 	entropy_model_config: str = ""  # TOML path for frozen byte LM; "" = tiny built-in LM
 	entropy_model_ckpt: str = ""  # safetensors checkpoint for frozen byte LM
 	pooler: str = "attn"  # "attn" (weighted pool) | "flatten" (concat+linear, fixed patches only)
