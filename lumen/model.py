@@ -35,6 +35,10 @@ class LumenCache:
 			[KVCache(model.core.rope_max + 1) for _ in range(cfg.dec_layers)]
 			if model.decoder.mode == "cross" else None
 		)
+		self.dec_rope_cross_kv: KVCache | None = (
+			KVCache(model.core.rope_max + 1)
+			if model.decoder.rope_cross is not None else None
+		)
 		self.concept_lang_cap: int = model.core.rope_max + 1
 		self.concept_lang: torch.Tensor | None = None
 		self.n_concepts: int = 0
@@ -56,6 +60,8 @@ class LumenCache:
 		if self.dec_cross_kv is not None:
 			for c in self.dec_cross_kv:
 				c.reset()
+		if self.dec_rope_cross_kv is not None:
+			self.dec_rope_cross_kv.reset()
 		if self.ent_cache is not None:
 			self.ent_cache.reset()
 		self.n_concepts = 0
@@ -107,10 +113,11 @@ class LumenModel(nn.Module):
 		return self.encoder.pool_patch(patch_h)
 
 	def _push_concepts_to_decoder(self, concepts: torch.Tensor, cache: LumenCache) -> None:
+		start = cache.n_concepts
 		if self.decoder.mode == "direct":
 			c_lang = self.decoder.to_lang(concepts)
 			B, K, D = c_lang.shape
-			end = cache.n_concepts + K
+			end = start + K
 			if (
 				cache.concept_lang is None
 				or cache.concept_lang.shape[0] != B
@@ -118,11 +125,13 @@ class LumenModel(nn.Module):
 				or cache.concept_lang.device != c_lang.device
 			):
 				cache.concept_lang = torch.empty((B, cache.concept_lang_cap, D), device=c_lang.device, dtype=c_lang.dtype)
-			cache.concept_lang[:, cache.n_concepts:end] = c_lang
+			cache.concept_lang[:, start:end] = c_lang
+			if self.decoder.rope_cross is not None:
+				self.decoder.rope_cross.append_kv(concepts, cache.dec_rope_cross_kv, concept_offset=start)
 			cache.n_concepts = end
 		else:
 			self.decoder.append_concepts(concepts, cache.dec_cross_kv)
-			cache.n_concepts += concepts.shape[1]
+			cache.n_concepts = start + concepts.shape[1]
 
 	def _forward_cached_exact(self, x: torch.Tensor, h_bytes: torch.Tensor, cache: LumenCache) -> torch.Tensor:
 		"""Incremental forward for decoder_shift='exact' (zero boundary lag)."""
@@ -233,9 +242,20 @@ class LumenModel(nn.Module):
 		if self.decoder.mode == "direct":
 			if L == 1:
 				c_lang = cache.concept_lang[:, max_avail : max_avail + 1]
+				avail_arg = max_avail
+				ctx_mask = None
 			else:
 				c_lang = cache.concept_lang[:, avail_t]
-			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, None, pos, c_lang=c_lang)
+				avail_arg = avail_t
+				ctx_mask = (
+					torch.arange(max_avail + 1, device=x.device)[None, :] <= avail_t[:, None]
+					if (self.decoder.rope_cross is not None and max_avail > 0) else None
+				)
+			logits = self.decoder.forward_cached(
+				h_bytes, cache.dec_self_kv, None, pos,
+				ctx_mask=ctx_mask, c_lang=c_lang,
+				rope_cross_kv=cache.dec_rope_cross_kv, avail=avail_arg
+			)
 		else:
 			ctx_mask = None
 			if L > 1 and max_avail > 0:
@@ -375,9 +395,16 @@ class LumenModel(nn.Module):
 		if self.decoder.mode == "direct":
 			if L == 1:
 				c_lang = cache.concept_lang[:, cache.cur_patch_id : cache.cur_patch_id + 1]
+				avail_arg = cache.cur_patch_id
 			else:
 				c_lang = cache.concept_lang[:, avail_t]
-			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, None, pos, c_lang=c_lang)
+				avail_arg = avail_t
+			logits = self.decoder.forward_cached(
+				h_bytes, cache.dec_self_kv, None, pos,
+				ctx_mask=ctx_mask if self.decoder.rope_cross is not None else None,
+				c_lang=c_lang,
+				rope_cross_kv=cache.dec_rope_cross_kv, avail=avail_arg
+			)
 		else:
 			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, cache.dec_cross_kv, pos, ctx_mask=ctx_mask)
 

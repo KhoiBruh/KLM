@@ -26,9 +26,10 @@ class ModelConfig:
 	entropy_max_concepts: int = 0  # >0: fixed concept buffer C for single-graph torch.compile (0 = dynamic)
 	entropy_model_config: str = ""  # TOML path for frozen byte LM; "" = tiny built-in LM
 	entropy_model_ckpt: str = ""  # safetensors checkpoint for frozen byte LM
-	pooler: str = "attn"  # "attn" (weighted pool) | "flatten" (concat+linear, fixed patches only)
+	pooler: str = "attn"  # "attn" | "flatten" (fixed only) | "multihead" (multi-head + intra-patch pos emb)
 	decoder_mode: str = "cross"  # "cross" (global cross-attn) | "direct" (O(T) gated concept injection)
 	decoder_shift: str = "patch"  # "patch" (t//P) | "exact" ((t+1)//P or pid[t+1], zero boundary lag)
+	dec_rope_cross_layer: int = -1  # >=0: add 1 Concept-RoPE cross-attn layer after this decoder layer (direct mode)
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False

@@ -203,3 +203,68 @@ def test_kv_cache_and_causality_lumen_v2(patcher, decoder_mode, router_threshold
 		g_c = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=True)
 		g_u = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=False)
 		assert g_c == g_u and len(g_c) == 24
+
+
+@pytest.mark.parametrize("patcher", ["fixed", "entropy"])
+def test_kv_cache_and_causality_lumen_v3_memory_upgrade(patcher):
+	"""LUMEN v3: multihead intra-patch pooling + 1-layer Concept-RoPE cross-attention."""
+	from lumen.optim import split_params
+
+	cfg = tiny_cfg(
+		patcher=patcher, entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
+		pooler="multihead", decoder_mode="direct", decoder_shift="exact", dec_rope_cross_layer=1,
+		core_residual_loop=True, beta_init=0.1,
+		use_context_memory=True, context_chunk_size=3, context_all_loops=False,
+		use_router=True, router_mode="monotonic",
+		local_window=12, core_window=4, enc_layers=2, dec_layers=3, core_layers=2, n_loops=4,
+	)
+	m = build_model(cfg).eval()
+
+	# Optimizer param grouping check: embeddings/queries/gates -> AdamW, linear projections -> Muon
+	muon, adamw = split_params(m)
+	muon_names = {n for n, _ in muon}
+	adam_names = {n for n, _ in adamw}
+	assert "encoder.in_patch_embed.weight" in adam_names
+	assert "encoder.pool_query_mh" in adam_names
+	assert "decoder.rope_cross.gate" in adam_names
+	assert "encoder.pool_v.weight" in muon_names
+	assert "decoder.rope_cross.q.weight" in muon_names
+	assert "decoder.rope_cross.kv.weight" in muon_names
+	assert "decoder.rope_cross.o.weight" in muon_names
+
+	B = 1 if patcher == "entropy" else 2
+	x = torch.randint(0, 256, (B, 40))
+
+	# 1. Strict byte-level causality
+	for t in (0, 3, 4, 15, 29, 39):
+		x2 = x.clone()
+		x2[:, t] = (x2[:, t] + 1) % 256
+		with torch.no_grad():
+			a, b = m(x), m(x2)
+		assert torch.allclose(a[:, :t], b[:, :t], atol=1e-5), f"future byte leaked at t={t}"
+		assert not torch.allclose(a[:, t:], b[:, t:]), f"byte t={t} had no effect"
+
+	# 2. Grad ckpt match
+	m.train()
+	y_no_ckpt = m(x)
+	m.set_grad_ckpt(True)
+	y_ckpt = m(x)
+	assert torch.allclose(y_no_ckpt, y_ckpt, atol=1e-5)
+	m.set_grad_ckpt(False)
+	m.eval()
+
+	# 3. KV-cache exact match
+	with torch.no_grad():
+		full = m(x)
+		by_one = _run_chunks(m, x, [1] * 40)
+		prefill_one = _run_chunks(m, x, [11] + [1] * 29)
+		mixed = _run_chunks(m, x, [1, 3, 6, 13, 17])
+	assert torch.allclose(by_one, full, atol=1e-5)
+	assert torch.allclose(prefill_one, full, atol=1e-5)
+	assert torch.allclose(mixed, full, atol=1e-5)
+
+	# 4. Greedy cached == uncached (for B=1)
+	if B == 1:
+		g_c = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=True)
+		g_u = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=False)
+		assert g_c == g_u and len(g_c) == 24

@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, GatedResidual, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
+from .common import Block, ConceptRoPECrossAttn, GatedResidual, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteDecoder(nn.Module):
@@ -14,8 +14,10 @@ class ByteDecoder(nn.Module):
 		self.cfg = cfg
 		self.mode = cfg.decoder_mode
 		self.shift = cfg.decoder_shift
+		self.rope_cross_layer = cfg.dec_rope_cross_layer
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
+		self.rope_cross = None
 		if self.mode == "direct":
 			self.layers = nn.ModuleList(
 				Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
@@ -23,6 +25,13 @@ class ByteDecoder(nn.Module):
 			)
 			self.to_lang = nn.Linear(cfg.d_core, d, bias=False)
 			self.concept_gate = GatedResidual(d, init=0.5)
+			if self.rope_cross_layer >= 0:
+				assert self.rope_cross_layer < cfg.dec_layers
+				concept_rope_max = (cfg.max_seq_len + 2) if cfg.patcher == "entropy" else (cfg.max_seq_len // cfg.patch_size + 3)
+				self.rope_cross = ConceptRoPECrossAttn(
+					d, cfg.n_heads_lang, cfg.d_core,
+					max_concepts=concept_rope_max, rope_base=cfg.rope_base, qk_norm=cfg.use_qk_norm
+				)
 		elif self.mode == "cross":
 			self.layers = nn.ModuleList(
 				Block(d, cfg.n_heads_lang, rope, cross_dim=cfg.d_core, qk_norm=cfg.use_qk_norm)
@@ -67,11 +76,16 @@ class ByteDecoder(nn.Module):
 			else:
 				c_per_byte = torch.gather(ctx, 1, avail.unsqueeze(-1).expand(-1, -1, ctx.shape[-1]))
 			h = self.concept_gate(h_bytes, self.to_lang(c_per_byte))
-			for layer in self.layers:
+			for i, layer in enumerate(self.layers):
 				if self.grad_ckpt and self.training:
 					h = checkpoint(layer, h, mask, False, None, None, bm, None, use_reentrant=False)
 				else:
 					h = layer(h, mask=mask, block_mask=bm)
+				if self.rope_cross is not None and i == self.rope_cross_layer:
+					if self.grad_ckpt and self.training:
+						h = checkpoint(self.rope_cross, h, ctx, avail, use_reentrant=False)
+					else:
+						h = self.rope_cross(h, ctx, avail)
 			return self.lm_head(self.norm(h))
 
 		C = ctx.shape[1]
@@ -101,7 +115,8 @@ class ByteDecoder(nn.Module):
 
 	def forward_cached(
 		self, h_bytes: torch.Tensor, self_kv: list[KVCache], cross_kv: list[KVCache] | None,
-		pos_offset: int, ctx_mask: torch.Tensor | None = None, c_lang: torch.Tensor | None = None
+		pos_offset: int, ctx_mask: torch.Tensor | None = None, c_lang: torch.Tensor | None = None,
+		rope_cross_kv: KVCache | None = None, avail: int | torch.Tensor | None = None
 	) -> torch.Tensor:
 		"""Incremental byte decoder: h_bytes [B, L, d_lang] -> logits [B, L, 256]."""
 		_, L, _ = h_bytes.shape
@@ -113,8 +128,10 @@ class ByteDecoder(nn.Module):
 
 		if self.mode == "direct":
 			h = self.concept_gate(h_bytes, c_lang)
-			for layer, skv in zip(self.layers, self_kv):
+			for i, (layer, skv) in enumerate(zip(self.layers, self_kv)):
 				h = layer.forward_cached(h, skv, pos_offset, window=window, mask=mask)
+				if self.rope_cross is not None and i == self.rope_cross_layer:
+					h = self.rope_cross.forward_cached(h, rope_cross_kv, avail, mask=ctx_mask)
 			return self.lm_head(self.norm(h))
 
 		h = h_bytes
