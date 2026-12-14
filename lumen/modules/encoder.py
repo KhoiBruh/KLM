@@ -49,13 +49,18 @@ class ByteEncoder(nn.Module):
 		if patch_ids is None:
 			patch_ids = patcher.patch_ids(x)
 		h = self.embed(x.long())
-		mask = sliding_causal_mask(T, self.cfg.local_window, x.device)
-		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, x.device) if self.cfg.use_flex_attention else None
+		window = self.cfg.local_window
+		if T <= window:
+			mask, bm, is_causal = None, None, True
+		elif self.cfg.use_flex_attention and x.is_cuda and T >= 128 and (T % 128 == 0 or torch.compiler.is_compiling()):
+			mask, bm, is_causal = None, sliding_block_mask(None, None, T, window, x.device), False
+		else:
+			mask, bm, is_causal = sliding_causal_mask(T, window, x.device), None, False
 		for layer in self.layers:
 			if self.grad_ckpt and self.training:
-				h = checkpoint(layer, h, mask, False, None, None, bm, None, use_reentrant=False)
+				h = checkpoint(layer, h, mask, is_causal, None, None, bm, None, use_reentrant=False)
 			else:
-				h = layer(h, mask=mask, block_mask=bm)
+				h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
 		h = self.norm(h)
 
 		# Fixed-size patches: fast reshape path (patch_ids is 1D [T]).

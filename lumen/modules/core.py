@@ -144,7 +144,10 @@ class LoopedCore(nn.Module):
 
 	def forward(self, h0: torch.Tensor, return_aux: bool = False):
 		h = h0
-		mask = sliding_causal_mask(h0.shape[1], self.core_window, h0.device) if self.core_window > 0 else None
+		mask = (
+			sliding_causal_mask(h0.shape[1], self.core_window, h0.device)
+			if (self.core_window > 0 and h0.shape[1] > self.core_window) else None
+		)
 		ps = [] if self.router is not None else None
 		hard_exit = (self.router is not None) and (not self.training) and (self.router.threshold > 0.0)
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None

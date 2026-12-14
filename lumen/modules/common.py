@@ -6,6 +6,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+_compiled_flex_fn = None
+
+
+def _run_flex_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_mask) -> torch.Tensor:
+	"""Run fused Triton FlexAttention both inside torch.compile and in eager CUDA prefill/eval."""
+	if torch.compiler.is_compiling():
+		return flex_attention(q, k, v, block_mask=block_mask)
+	global _compiled_flex_fn
+	if _compiled_flex_fn is None:
+		_compiled_flex_fn = torch.compile(flex_attention)
+	return _compiled_flex_fn(q, k, v, block_mask=block_mask)
+
 
 class RMSNorm(nn.Module):
 	def __init__(self, dim: int, eps: float = 1e-6):
@@ -123,9 +135,9 @@ class Attention(nn.Module):
 			k = torch.cat((k_prev, k), dim=2)
 			v = torch.cat((v_prev, v), dim=2)
 
-		if block_mask is not None and torch.compiler.is_compiling():
-			y = flex_attention(q, k, v, block_mask=block_mask)
-		else:  # eager fallback: flex_attention uncompiled is slow, SDPA with bool mask is exact
+		if block_mask is not None and q.is_cuda and q.shape[-1] in (16, 32, 64, 128):
+			y = _run_flex_attention(q, k, v, block_mask)
+		else:
 			y = F.scaled_dot_product_attention(
 				q, k, v, attn_mask=mask,
 				is_causal=is_causal and mask is None
@@ -292,7 +304,7 @@ class ConceptRoPECrossAttn(nn.Module):
 		B, L, _ = x.shape
 		return x.view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
 
-	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor) -> torch.Tensor:
+	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor, ctx_block_mask=None) -> torch.Tensor:
 		B, T, _ = h.shape
 		C = ctx.shape[1]
 		q = self._split(self.q(self.norm_q(h)))
@@ -304,12 +316,14 @@ class ConceptRoPECrossAttn(nn.Module):
 		q = apply_rope_indexed(q, self.rope, avail)
 		k = self.rope(k, offset=0)
 
-		if avail.ndim == 1:
-			ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= avail[:, None]
+		if ctx_block_mask is not None and q.is_cuda and q.shape[-1] in (16, 32, 64, 128):
+			y = _run_flex_attention(q, k, v, ctx_block_mask)
 		else:
-			ctx_mask = (torch.arange(C, device=ctx.device)[None, None, :] <= avail[:, :, None]).unsqueeze(1)
-
-		y = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask, is_causal=False)
+			if avail.ndim == 1:
+				ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= avail[:, None]
+			else:
+				ctx_mask = (torch.arange(C, device=ctx.device)[None, None, :] <= avail[:, :, None]).unsqueeze(1)
+			y = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask, is_causal=False)
 		out = self.o(y.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim))
 		return h + self.gate * out
 
@@ -385,20 +399,24 @@ def _cached_block_mask(key, make):
 	return bm
 
 
-def sliding_block_mask(B: int, H: int, L: int, window: int, device):
-	"""Flex BlockMask for sliding causal attention (same semantics as sliding_causal_mask)."""
+def sliding_block_mask(B: int | None, H: int | None, L: int, window: int, device):
+	"""Flex BlockMask for sliding causal attention (broadcasts across B and H)."""
 	def make():
 		def mask_mod(b, h, q, kv):
 			d = q - kv
 			return (d >= 0) & (d < window)
-		return create_block_mask(mask_mod, B, H, L, L, device=device)
-	return _cached_block_mask(("slide", B, H, L, window, str(device)), make)
+		return create_block_mask(mask_mod, None, None, L, L, device=device)
+	return _cached_block_mask(("slide", L, window, str(device)), make)
 
 
-def patch_block_mask(B: int, H: int, T: int, C: int, patch_size: int, device):
-	"""Flex BlockMask for decoder cross-attention: query byte q attends ctx kv <= q // patch_size."""
+def patch_block_mask(B: int | None, H: int | None, T: int, C: int, patch_size: int, device, exact: bool = False):
+	"""Flex BlockMask for fixed-patch decoder cross-attention (broadcasts across B and H)."""
 	def make():
-		def mask_mod(b, h, q, kv):
-			return kv <= q // patch_size
-		return create_block_mask(mask_mod, B, H, T, C, device=device)
-	return _cached_block_mask(("patch", B, H, T, C, patch_size, str(device)), make)
+		if exact:
+			def mask_mod(b, h, q, kv):
+				return kv <= (q + 1) // patch_size
+		else:
+			def mask_mod(b, h, q, kv):
+				return kv <= q // patch_size
+		return create_block_mask(mask_mod, None, None, T, C, device=device)
+	return _cached_block_mask(("patch", T, C, patch_size, exact, str(device)), make)

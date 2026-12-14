@@ -1,0 +1,31 @@
+# Dense causal byte Transformer (~39.99M params, 239.9M FLOPs/byte) — 500M-byte run
+# Preserves runs/baseline_40m (105M-byte run) for 105M -> 500M scaling comparison.
+# 7600 steps x 65,536 bytes/step = 498.1M bytes (~12.5 bytes/param) with WSD (20% cooldown) + EMA.
+[model]
+model_type = "baseline"
+d_model = 640
+n_layers = 8
+n_heads = 10
+use_qk_norm = true
+max_seq_len = 4096
+
+[train]
+dataset = "fineweb-edu"
+train_bytes = 1_000_000_000
+val_bytes = 5_000_000
+seq_len = 2048
+batch_size = 8
+grad_accum = 4
+steps = 7600
+warmup = 200
+learn_rate = 2.5e-3
+weight_decay = 0.05
+lr_schedule = "wsd"
+cooldown_ratio = 0.2
+ema_decay = 0.999
+grad_ckpt = true
+compile = true
+eval_every = 500
+eval_batches = 40
+save_every = 1900
+out_dir = "runs/baseline_40m_500m"

@@ -67,33 +67,46 @@ class ByteDecoder(nn.Module):
 				1
 			)  # [B, C, d_core]
 
-		mask = sliding_causal_mask(T, self.cfg.local_window, h_bytes.device)
-		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, h_bytes.device) if self.cfg.use_flex_attention else None
+		window = self.cfg.local_window
+		use_flex = self.cfg.use_flex_attention and h_bytes.is_cuda and T >= 128 and (T % 128 == 0 or torch.compiler.is_compiling())
+		if T <= window:
+			mask, bm, is_causal = None, None, True
+		elif use_flex:
+			mask, bm, is_causal = None, sliding_block_mask(None, None, T, window, h_bytes.device), False
+		else:
+			mask, bm, is_causal = sliding_causal_mask(T, window, h_bytes.device), None, False
 
 		if self.mode == "direct":
 			if avail.ndim == 1:
 				c_per_byte = ctx[:, avail]
+				rc_bm = (
+					patch_block_mask(None, None, T, ctx.shape[1], self.cfg.patch_size, h_bytes.device, exact=(self.shift == "exact"))
+					if (self.rope_cross is not None and use_flex)
+					else None
+				)
 			else:
 				c_per_byte = torch.gather(ctx, 1, avail.unsqueeze(-1).expand(-1, -1, ctx.shape[-1]))
+				rc_bm = None
 			h = self.concept_gate(h_bytes, self.to_lang(c_per_byte))
 			for i, layer in enumerate(self.layers):
 				if self.grad_ckpt and self.training:
-					h = checkpoint(layer, h, mask, False, None, None, bm, None, use_reentrant=False)
+					h = checkpoint(layer, h, mask, is_causal, None, None, bm, None, use_reentrant=False)
 				else:
-					h = layer(h, mask=mask, block_mask=bm)
+					h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
 				if self.rope_cross is not None and i == self.rope_cross_layer:
 					if self.grad_ckpt and self.training:
-						h = checkpoint(self.rope_cross, h, ctx, avail, use_reentrant=False)
+						h = checkpoint(self.rope_cross, h, ctx, avail, rc_bm, use_reentrant=False)
 					else:
-						h = self.rope_cross(h, ctx, avail)
+						h = self.rope_cross(h, ctx, avail, ctx_block_mask=rc_bm)
 			return self.lm_head(self.norm(h))
 
 		C = ctx.shape[1]
 		if avail.ndim == 1:
-			ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= avail[:, None]
-			if self.cfg.use_flex_attention and self.shift == "patch":
-				ctx_bm = patch_block_mask(B, self.cfg.n_heads_lang, T, C, self.cfg.patch_size, h_bytes.device)
+			if use_flex:
+				ctx_mask = None
+				ctx_bm = patch_block_mask(None, None, T, C, self.cfg.patch_size, h_bytes.device, exact=(self.shift == "exact"))
 			else:
+				ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= avail[:, None]
 				ctx_bm = None
 		else:
 			ctx_mask = (torch.arange(C, device=ctx.device)[None, None, :] <= avail[:, :, None]).unsqueeze(1)
@@ -102,9 +115,9 @@ class ByteDecoder(nn.Module):
 		h = h_bytes
 		for layer in self.layers:
 			if self.grad_ckpt and self.training:
-				h = checkpoint(layer, h, mask, False, ctx, ctx_mask, bm, ctx_bm, use_reentrant=False)
+				h = checkpoint(layer, h, mask, is_causal, ctx, ctx_mask, bm, ctx_bm, use_reentrant=False)
 			else:
-				h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask, block_mask=bm, ctx_block_mask=ctx_bm)
+				h = layer(h, mask=mask, is_causal=is_causal, ctx=ctx, ctx_mask=ctx_mask, block_mask=bm, ctx_block_mask=ctx_bm)
 
 		return self.lm_head(self.norm(h))
 
