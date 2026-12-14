@@ -37,7 +37,9 @@ class LumenModel(nn.Module):
 			self.decoder.lm_head.weight = self.encoder.embed.weight
 
 	def set_grad_ckpt(self, on: bool):
+		self.encoder.grad_ckpt = on
 		self.core.grad_ckpt = on
+		self.decoder.grad_ckpt = on
 
 	def forward(self, x: torch.Tensor, return_aux: bool = False):
 		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""

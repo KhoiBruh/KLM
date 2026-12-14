@@ -97,6 +97,18 @@ class LoopedCore(nn.Module):
 
 		return self.out_norm(torch.cat(chunk_outs, dim=1))
 
+	def _loop_step(self, h, h0, step_e, mask, use_static: bool):
+		z = self.in_norm(h + self.beta * h0 + step_e)
+		if use_static:
+			z = self.static_memory(z)
+		if self.context_memory is not None:
+			z = self.context_memory(z)
+		p = self.router(z) if self.router is not None else None
+		h_new = self._block(z, mask)
+		if p is not None:
+			return h + p.unsqueeze(-1).to(h.dtype) * (h_new - h), p
+		return h_new
+
 	def forward(self, h0: torch.Tensor, return_aux: bool = False):
 		h = h0
 		mask = sliding_causal_mask(h0.shape[1], self.core_window, h0.device) if self.core_window > 0 else None
@@ -105,33 +117,29 @@ class LoopedCore(nn.Module):
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
 
 		for r in range(self.cfg.n_loops):
-			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
-			if self.static_memory is not None and r in self.static_read_loops:
-				z = self.static_memory(z)
-			if self.context_memory is not None:
-				z = self.context_memory(z)
-
-			p = None
-			if self.router is not None:
+			use_static = self.static_memory is not None and r in self.static_read_loops
+			step_e = self.step_emb.weight[r]
+			if hard_exit:
+				z = self.in_norm(h + self.beta * h0 + step_e)
+				if use_static:
+					z = self.static_memory(z)
+				if self.context_memory is not None:
+					z = self.context_memory(z)
 				p = self.router(z)
-				if hard_exit:
-					active = active & (p >= self.router.threshold)
-					ps.append(active.float())
-				else:
-					ps.append(p)
-
-			if self.grad_ckpt and self.training:
-				h_new = checkpoint(self._block, z, mask, use_reentrant=False)
-			else:
+				active = active & (p >= self.router.threshold)
+				ps.append(active.float())
 				h_new = self._block(z, mask)
-
-			if self.router is not None:
-				if hard_exit:
-					h = torch.where(active.unsqueeze(-1), h_new, h)
-				else:
-					h = h + p.unsqueeze(-1).to(h.dtype) * (h_new - h)
+				h = torch.where(active.unsqueeze(-1), h_new, h)
 			else:
-				h = h_new
+				if self.grad_ckpt and self.training:
+					res = checkpoint(self._loop_step, h, h0, step_e, mask, use_static, use_reentrant=False)
+				else:
+					res = self._loop_step(h, h0, step_e, mask, use_static)
+				if self.router is not None:
+					h, p = res
+					ps.append(p)
+				else:
+					h = res
 
 		out = self.out_norm(h)
 		aux = self.router.compute_aux_loss(ps) if self.router is not None else None

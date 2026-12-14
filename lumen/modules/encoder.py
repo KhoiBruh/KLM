@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from .common import Block, RMSNorm, RotaryEmbedding, sliding_block_mask, sliding_causal_mask
 
@@ -27,6 +28,7 @@ class ByteEncoder(nn.Module):
 			self.pool_query = nn.Parameter(torch.randn(d) * d ** -0.5)
 			self.to_core = nn.Linear(d, cfg.d_core, False)
 		self.out_norm = RMSNorm(cfg.d_core)
+		self.grad_ckpt = False
 
 	def forward(self, x: torch.Tensor, patcher, patch_ids: torch.Tensor | None = None):
 		"""x: [B, T] uint8/long -> (byte states [B,T,d_lang], concepts [B,C,d_core])."""
@@ -37,7 +39,10 @@ class ByteEncoder(nn.Module):
 		mask = sliding_causal_mask(T, self.cfg.local_window, x.device)
 		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, x.device) if self.cfg.use_flex_attention else None
 		for layer in self.layers:
-			h = layer(h, mask=mask, block_mask=bm)
+			if self.grad_ckpt and self.training:
+				h = checkpoint(layer, h, mask, False, None, None, bm, None, use_reentrant=False)
+			else:
+				h = layer(h, mask=mask, block_mask=bm)
 		h = self.norm(h)
 
 		# Fixed-size patches: fast reshape path (patch_ids is 1D [T]).

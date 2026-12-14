@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from .common import Block, RMSNorm, RotaryEmbedding, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
@@ -20,6 +21,7 @@ class ByteDecoder(nn.Module):
 		self.bos = nn.Parameter(torch.zeros(1, 1, cfg.d_core))
 		self.norm = RMSNorm(d)
 		self.lm_head = nn.Linear(d, cfg.vocab_size, False)
+		self.grad_ckpt = False
 
 	def forward(self, h_bytes, concepts, patch_ids):
 		"""h_bytes [B,T,d_lang], concepts [B,C,d_core], patch_ids [T] -> logits [B,T,256].
@@ -44,6 +46,9 @@ class ByteDecoder(nn.Module):
 		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, h_bytes.device) if self.cfg.use_flex_attention else None
 		h = h_bytes
 		for layer in self.layers:
-			h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask, block_mask=bm, ctx_block_mask=ctx_bm)
+			if self.grad_ckpt and self.training:
+				h = checkpoint(layer, h, mask, False, ctx, ctx_mask, bm, ctx_bm, use_reentrant=False)
+			else:
+				h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask, block_mask=bm, ctx_block_mask=ctx_bm)
 
 		return self.lm_head(self.norm(h))
