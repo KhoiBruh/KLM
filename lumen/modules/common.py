@@ -51,6 +51,36 @@ class RotaryEmbedding(nn.Module):
 		return out.flatten(-2)
 
 
+class KVCache:
+	"""Pre-allocated [B, H, capacity, Dh] KV buffer with zero-copy slicing."""
+
+	def __init__(self, capacity: int):
+		self.capacity = capacity
+		self.k: torch.Tensor | None = None
+		self.v: torch.Tensor | None = None
+		self.length: int = 0
+
+	def reset(self):
+		self.length = 0
+
+	def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+		B, H, L, Dh = k.shape
+		end = self.length + L
+		if end > self.capacity:
+			raise ValueError(f"KVCache overflow: {end} > capacity {self.capacity}")
+		if self.k is None or self.k.shape[0] != B or self.k.dtype != k.dtype or self.k.device != k.device:
+			self.k = torch.empty((B, H, self.capacity, Dh), device=k.device, dtype=k.dtype)
+			self.v = torch.empty((B, H, self.capacity, Dh), device=v.device, dtype=v.dtype)
+		self.k[:, :, self.length:end] = k
+		self.v[:, :, self.length:end] = v
+		self.length = end
+		return self.k[:, :, :end], self.v[:, :, :end]
+
+	def view(self, start: int = 0, end: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+		end = self.length if end is None else end
+		return self.k[:, :, start:end], self.v[:, :, start:end]
+
+
 class Attention(nn.Module):
 	"""Multi-head attention (self or cross) built on SDPA."""
 
@@ -106,6 +136,56 @@ class Attention(nn.Module):
 			return out, (k, v)
 		return out
 
+	def forward_cached(
+		self, x: torch.Tensor, cache: KVCache, pos_offset: int,
+		window: int = 0, mask: torch.Tensor | None = None
+	) -> torch.Tensor:
+		B, L, _ = x.shape
+		q = self._split(self.q(x))
+		k, v = self.kv(x).chunk(2, dim=-1)
+		k, v = self._split(k), self._split(v)
+		if self.q_norm is not None:
+			q, k = self.q_norm(q), self.k_norm(k)
+		if self.rope is not None:
+			q = self.rope(q, offset=pos_offset)
+			k = self.rope(k, offset=pos_offset)
+
+		cache.update(k, v)
+		end = cache.length
+		kv_start = max(0, pos_offset - window + 1) if window > 0 else 0
+		k_view, v_view = cache.view(kv_start, end)
+
+		if mask is not None:
+			is_causal = False
+		elif L == 1:
+			is_causal = False
+		elif pos_offset == 0 and (window == 0 or L <= window):
+			is_causal = True
+		else:
+			mask = chunk_causal_mask(L, end - kv_start, pos_offset, kv_start, window, x.device)
+			is_causal = False
+
+		y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=mask, is_causal=is_causal)
+		return self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
+
+	def append_kv(self, ctx: torch.Tensor, cache: KVCache) -> None:
+		k, v = self.kv(ctx).chunk(2, dim=-1)
+		k, v = self._split(k), self._split(v)
+		if self.k_norm is not None:
+			k = self.k_norm(k)
+		cache.update(k, v)
+
+	def forward_cross_cached(
+		self, x: torch.Tensor, cache: KVCache, mask: torch.Tensor | None = None
+	) -> torch.Tensor:
+		B, L, _ = x.shape
+		q = self._split(self.q(x))
+		if self.q_norm is not None:
+			q = self.q_norm(q)
+		k_view, v_view = cache.view()
+		y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=mask, is_causal=False)
+		return self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
+
 
 class Block(nn.Module):
 	"""Pre-norm transformer block with optional cross-attention."""
@@ -149,6 +229,16 @@ class Block(nn.Module):
 		if return_kv:
 			return x, new_kv
 		return x
+
+	def forward_cached(
+		self, x: torch.Tensor, self_cache: KVCache, pos_offset: int,
+		window: int = 0, mask: torch.Tensor | None = None,
+		cross_cache: KVCache | None = None, ctx_mask: torch.Tensor | None = None
+	) -> torch.Tensor:
+		x = x + self.attn.forward_cached(self.norm1(x), self_cache, pos_offset, window=window, mask=mask)
+		if self.cross is not None:
+			x = x + self.cross.forward_cross_cached(self.norm_c(x), cross_cache, mask=ctx_mask)
+		return x + self.ffn(self.norm2(x))
 
 
 class GatedResidual(nn.Module):

@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, RMSNorm, RotaryEmbedding, sliding_block_mask, sliding_causal_mask
+from .common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteEncoder(nn.Module):
@@ -75,3 +75,56 @@ class ByteEncoder(nn.Module):
 		pooled = torch.zeros(B * C, h.shape[-1], device=h.device, dtype=h.dtype)
 		pooled.index_add_(0, flat_idx, h.reshape(-1, h.shape[-1]) * w.unsqueeze(-1))
 		return h, self.out_norm(self.to_core(pooled.view(B, C, -1)))
+
+	def forward_bytes_cached(self, x: torch.Tensor, kv_caches: list[KVCache], pos_offset: int) -> torch.Tensor:
+		"""Incremental byte encoder: x [B, L] -> byte states [B, L, d_lang]."""
+		_, L = x.shape
+		h = self.embed(x.long())
+		window = self.cfg.local_window
+		mask = None
+		if L > 1 and (pos_offset > 0 or (window > 0 and L > window)):
+			kv_start = max(0, pos_offset - window + 1) if window > 0 else 0
+			mask = chunk_causal_mask(L, pos_offset + L - kv_start, pos_offset, kv_start, window, x.device)
+		for layer, kv in zip(self.layers, kv_caches):
+			h = layer.forward_cached(h, kv, pos_offset, window=window, mask=mask)
+		return self.norm(h)
+
+	def pool_patch(self, hp: torch.Tensor) -> torch.Tensor:
+		"""Pool a single completed patch hp [B, L_p, d_lang] -> concept [B, 1, d_core]."""
+		B, P, D = hp.shape
+		if self.pooler == "flatten":
+			return self.out_norm(self.to_core(hp.reshape(B, 1, P * D)))
+		scores = (hp @ self.pool_query).float() * (D ** -0.5)
+		w = torch.softmax(scores, dim=-1).to(hp.dtype)
+		pooled = (w.unsqueeze(-1) * hp).sum(dim=1, keepdim=True)
+		return self.out_norm(self.to_core(pooled))
+
+	def pool_fixed_patches(self, h: torch.Tensor, patch_size: int) -> torch.Tensor:
+		"""Pool K fixed patches h [B, K*P, d_lang] -> concepts [B, K, d_core]."""
+		B, T, D = h.shape
+		K = T // patch_size
+		hp = h.view(B, K, patch_size, D)
+		if self.pooler == "flatten":
+			return self.out_norm(self.to_core(hp.reshape(B, K, patch_size * D)))
+		scores = (hp @ self.pool_query).float() * (D ** -0.5)
+		w = torch.softmax(scores, dim=-1).to(hp.dtype)
+		pooled = (w.unsqueeze(-1) * hp).sum(dim=2)
+		return self.out_norm(self.to_core(pooled))
+
+	def pool_variable_patches(self, h: torch.Tensor, patch_ids: torch.Tensor, num_patches: int) -> torch.Tensor:
+		"""Segmented softmax pooling over h [B, L, d_lang] with 0-indexed patch_ids [B, L] in [0, num_patches)."""
+		if self.pooler == "flatten":
+			raise ValueError("pooler='flatten' only supports fixed patches")
+		B, _, D = h.shape
+		C = num_patches
+		scores = (h @ self.pool_query).float() * (D ** -0.5)
+		flat_idx = (patch_ids + (torch.arange(B, device=h.device) * C)[:, None]).reshape(-1)
+		max_s = torch.full((B * C,), -1e9, device=h.device, dtype=torch.float32)
+		max_s.scatter_reduce_(0, flat_idx, scores.reshape(-1), reduce="amax", include_self=True)
+		exp_s = torch.exp(scores.reshape(-1) - max_s[flat_idx])
+		sum_e = torch.zeros(B * C, device=h.device, dtype=torch.float32)
+		sum_e.scatter_add_(0, flat_idx, exp_s)
+		w = (exp_s / sum_e[flat_idx].clamp_min(1e-12)).to(h.dtype)
+		pooled = torch.zeros(B * C, D, device=h.device, dtype=h.dtype)
+		pooled.index_add_(0, flat_idx, h.reshape(-1, D) * w.unsqueeze(-1))
+		return self.out_norm(self.to_core(pooled.view(B, C, D)))

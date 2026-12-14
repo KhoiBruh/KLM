@@ -124,6 +124,81 @@ class EntropyPatcher(nn.Module):
 	def health_stats(self) -> dict[str, float]:
 		return dict(self._last_stats)
 
+	def init_cache(self) -> EntropyPatcherCache:
+		return EntropyPatcherCache(self.ent_lm.init_cache())
+
+	@torch.no_grad()
+	def patch_ids_cached(self, x: torch.Tensor, cache: EntropyPatcherCache) -> list[int]:
+		"""Incrementally compute strictly causal patch IDs for x [1, L]."""
+		B, L = x.shape
+		if B != 1:
+			raise ValueError(f"EntropyPatcher KV-cache requires batch_size=1, got {B}")
+
+		ent_logits = self.ent_lm.forward_cached(x, cache.ent_cache).float()
+		log_p = F.log_softmax(ent_logits, dim=-1)
+		h_list = (-(log_p.exp() * log_p).sum(dim=-1) / math.log(2.0))[0].tolist()
+
+		pids: list[int] = []
+		pos = cache.byte_pos
+		max_p = self.max_patch_size
+		max_c = self.max_concepts
+		thr = self.threshold
+		delta = self.delta
+
+		for s in range(L):
+			t = pos + s
+			if t == 0:
+				cache.last_trig = 0
+				cache.last_pid = 0
+				cache.prev_H = None
+				pids.append(0)
+				continue
+
+			h_t = cache.pending_H if s == 0 else h_list[s - 1]
+			trig = h_t > thr
+			if delta > 0.0 and cache.prev_H is not None and (h_t - cache.prev_H) > delta:
+				trig = True
+
+			if trig:
+				cache.last_trig = t
+				is_start = True
+			else:
+				dist = t - cache.last_trig
+				is_start = (dist > 0) and (dist % max_p == 0)
+
+			if is_start:
+				nxt = cache.last_pid + 1
+				if max_c > 0 and nxt >= max_c:
+					nxt = max_c - 1
+				cache.last_pid = nxt
+
+			cache.prev_H = h_t
+			pids.append(cache.last_pid)
+
+		cache.pending_H = h_list[-1]
+		cache.byte_pos = pos + L
+		return pids
+
+
+class EntropyPatcherCache:
+	"""Incremental boundary-tracking cache for EntropyPatcher."""
+
+	def __init__(self, ent_cache):
+		self.ent_cache = ent_cache
+		self.byte_pos: int = 0
+		self.last_trig: int = 0
+		self.last_pid: int = 0
+		self.prev_H: float | None = None
+		self.pending_H: float | None = None
+
+	def reset(self):
+		self.ent_cache.reset()
+		self.byte_pos = 0
+		self.last_trig = 0
+		self.last_pid = 0
+		self.prev_H = None
+		self.pending_H = None
+
 
 def build_patcher(cfg):
 	if cfg.patcher == "fixed":

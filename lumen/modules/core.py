@@ -5,8 +5,29 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_causal_mask
+from .common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_causal_mask
 from .stubs import ContextMemory, HaltingRouter, StaticMemory
+
+
+class CoreCache:
+	"""Incremental inference cache for LoopedCore (per-loop KV + ContextMemory states)."""
+
+	def __init__(self, n_loops: int, n_layers: int, capacity: int):
+		self.kv: list[list[KVCache]] = [
+			[KVCache(capacity) for _ in range(n_layers)]
+			for _ in range(n_loops)
+		]
+		self.concept_pos: int = 0
+		self.ctx_states: list[torch.Tensor | None] = [None] * n_loops
+		self.ctx_bufs: list[torch.Tensor | None] = [None] * n_loops
+
+	def reset(self):
+		self.concept_pos = 0
+		for loop_kv in self.kv:
+			for c in loop_kv:
+				c.reset()
+		for r in range(len(self.ctx_states)):
+			self.ctx_states[r] = None
 
 
 class LoopedCore(nn.Module):
@@ -15,6 +36,7 @@ class LoopedCore(nn.Module):
 		self.cfg = cfg
 		d = cfg.d_core
 		rope_max = cfg.max_seq_len + 1 if cfg.patcher == "entropy" else cfg.max_seq_len // cfg.patch_size + 1
+		self.rope_max = rope_max
 		rope = RotaryEmbedding(
 			d // cfg.n_heads_core,
 			rope_max,
@@ -146,3 +168,87 @@ class LoopedCore(nn.Module):
 		if return_aux:
 			return out, aux
 		return out
+
+	def init_cache(self) -> CoreCache:
+		return CoreCache(self.cfg.n_loops, len(self.layers), self.rope_max)
+
+	def _context_memory_cached(self, z: torch.Tensor, r: int, cache: CoreCache) -> torch.Tensor:
+		cm = self.context_memory
+		Lc = cm.chunk_size
+		B, K, D = z.shape
+		state = cache.ctx_states[r]
+		if state is None or state.shape[0] != B or state.device != z.device:
+			state = cm.init_state(B, z.device)
+			cache.ctx_states[r] = state
+		buf = cache.ctx_bufs[r]
+		if buf is None or buf.shape[0] != B or buf.dtype != z.dtype or buf.device != z.device:
+			buf = torch.empty((B, Lc, D), device=z.device, dtype=z.dtype)
+			cache.ctx_bufs[r] = buf
+
+		buf_len = cache.concept_pos % Lc
+		if K == 1:
+			out = cm.read(z, state)
+			buf[:, buf_len : buf_len + 1] = z
+			if buf_len + 1 == Lc:
+				cache.ctx_states[r] = cm.write(buf, state)
+			return out
+
+		outs = []
+		offset = 0
+		while offset < K:
+			take = min(Lc - buf_len, K - offset)
+			z_slice = z[:, offset : offset + take]
+			outs.append(cm.read(z_slice, state))
+			buf[:, buf_len : buf_len + take] = z_slice
+			buf_len += take
+			offset += take
+			if buf_len == Lc:
+				state = cm.write(buf, state)
+				buf_len = 0
+		cache.ctx_states[r] = state
+		return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
+
+	def _block_cached(
+		self, z: torch.Tensor, loop_kv: list[KVCache], pos_offset: int,
+		window: int, mask: torch.Tensor | None
+	) -> torch.Tensor:
+		for layer, kv in zip(self.layers, loop_kv):
+			z = layer.forward_cached(z, kv, pos_offset, window=window, mask=mask)
+		return z
+
+	def forward_cached(self, h0: torch.Tensor, cache: CoreCache) -> torch.Tensor:
+		"""Incremental reasoning core: h0 [B, K, d_core] -> concepts [B, K, d_core]."""
+		_, K, _ = h0.shape
+		pos = cache.concept_pos
+		window = self.core_window
+		mask = None
+		if K > 1 and (pos > 0 or (window > 0 and K > window)):
+			kv_start = max(0, pos - window + 1) if window > 0 else 0
+			mask = chunk_causal_mask(K, pos + K - kv_start, pos, kv_start, window, h0.device)
+
+		h = h0
+		hard_exit = (self.router is not None) and (not self.training) and (self.router.threshold > 0.0)
+		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
+
+		for r in range(self.cfg.n_loops):
+			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
+			if self.static_memory is not None and r in self.static_read_loops:
+				z = self.static_memory(z)
+			if self.context_memory is not None:
+				z = self._context_memory_cached(z, r, cache)
+
+			if hard_exit:
+				p = self.router(z)
+				active = active & (p >= self.router.threshold)
+				h_new = self._block_cached(z, cache.kv[r], pos, window, mask)
+				h = torch.where(active.unsqueeze(-1), h_new, h)
+			else:
+				p = self.router(z) if self.router is not None else None
+				h_new = self._block_cached(z, cache.kv[r], pos, window, mask)
+				if p is not None:
+					h = h + p.unsqueeze(-1).to(h.dtype) * (h_new - h)
+				else:
+					h = h_new
+
+		cache.concept_pos = pos + K
+		return self.out_norm(h)

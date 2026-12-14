@@ -6,6 +6,17 @@ from lumen.generate import generate, next_byte_logits
 from lumen.model import build_model
 
 
+def _run_chunks(model, x, chunk_sizes):
+	cache = model.init_cache()
+	outs = []
+	pos = 0
+	for sz in chunk_sizes:
+		outs.append(model.forward_cached(x[:, pos : pos + sz], cache))
+		pos += sz
+	assert pos == x.shape[1]
+	return torch.cat(outs, dim=1)
+
+
 @pytest.mark.parametrize("model_type", ["lumen", "baseline"])
 def test_incremental_logits_match_parallel_forward(model_type):
 	m = build_model(tiny_cfg(model_type=model_type)).eval()
@@ -17,7 +28,135 @@ def test_incremental_logits_match_parallel_forward(model_type):
 		assert torch.allclose(inc, full[:, L - 1], atol=1e-5), L
 
 
-def test_generate_runs_and_respects_length():
-	m = build_model(tiny_cfg())
-	out = generate(m, b"hi", max_new=70, stop_byte=None)  # exceeds max_seq_len
+@pytest.mark.parametrize("use_qk_norm", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_kv_cache_matches_parallel_baseline(use_qk_norm, batch_size):
+	m = build_model(tiny_cfg(model_type="baseline", use_qk_norm=use_qk_norm)).eval()
+	x = torch.randint(0, 256, (batch_size, 32))
+	with torch.no_grad():
+		full = m(x)
+		by_one = _run_chunks(m, x, [1] * 32)
+		prefill_then_one = _run_chunks(m, x, [9] + [1] * 23)
+		mixed = _run_chunks(m, x, [1, 3, 7, 11, 10])
+	assert torch.allclose(by_one, full, atol=1e-5)
+	assert torch.allclose(prefill_then_one, full, atol=1e-5)
+	assert torch.allclose(mixed, full, atol=1e-5)
+
+
+@pytest.mark.parametrize("pooler", ["attn", "flatten"])
+@pytest.mark.parametrize("core_window", [0, 3])
+def test_kv_cache_matches_parallel_lumen_fixed(pooler, core_window):
+	cfg = tiny_cfg(
+		pooler=pooler, use_qk_norm=True,
+		local_window=12, core_window=core_window,
+		enc_layers=2, dec_layers=2, core_layers=2, n_loops=3,
+	)
+	m = build_model(cfg).eval()
+	x = torch.randint(0, 256, (2, 32))
+	with torch.no_grad():
+		full = m(x)
+		by_one = _run_chunks(m, x, [1] * 32)
+		prefill_unaligned = _run_chunks(m, x, [5] + [1] * 27)
+		mixed = _run_chunks(m, x, [1, 2, 5, 4, 9, 11])
+	assert torch.allclose(by_one, full, atol=1e-5)
+	assert torch.allclose(prefill_unaligned, full, atol=1e-5)
+	assert torch.allclose(mixed, full, atol=1e-5)
+
+
+@pytest.mark.parametrize("router_threshold", [0.0, 0.5, 0.99])
+def test_kv_cache_matches_parallel_lumen_all_stages(router_threshold):
+	cfg = tiny_cfg(
+		use_static_memory=True, pkm_heads=2, pkm_subkeys=8, pkm_topk=4, pkm_candidates=4,
+		use_context_memory=True, context_chunk_size=3,
+		use_router=True, router_threshold=router_threshold,
+		local_window=12, core_window=4, core_layers=2, n_loops=4,
+	)
+	m = build_model(cfg).eval()
+	x = torch.randint(0, 256, (2, 40))  # 10 concepts -> chunks [3, 3, 3, 1]
+	with torch.no_grad():
+		full = m(x)
+		by_one = _run_chunks(m, x, [1] * 40)
+		prefill_then_one = _run_chunks(m, x, [15] + [1] * 25)
+		mixed = _run_chunks(m, x, [2, 6, 13, 4, 15])
+	assert torch.allclose(by_one, full, atol=1e-5)
+	assert torch.allclose(prefill_then_one, full, atol=1e-5)
+	assert torch.allclose(mixed, full, atol=1e-5)
+
+
+@pytest.mark.parametrize("delta", [0.0, 0.05])
+@pytest.mark.parametrize("max_concepts", [0, 4])
+def test_kv_cache_matches_parallel_lumen_entropy_full_stack(delta, max_concepts):
+	cfg = tiny_cfg(
+		patcher="entropy", entropy_threshold=7.95, entropy_delta=delta,
+		max_patch_size=5, entropy_max_concepts=max_concepts,
+		use_static_memory=True, pkm_heads=2, pkm_subkeys=8, pkm_topk=4, pkm_candidates=4,
+		use_context_memory=True, context_chunk_size=3,
+		use_router=True, router_threshold=0.5,
+		local_window=12, core_window=4, enc_layers=2, dec_layers=2, core_layers=2, n_loops=3,
+	)
+	m = build_model(cfg).eval()
+	x = torch.randint(0, 256, (1, 40))
+	with torch.no_grad():
+		full = m(x)
+		by_one = _run_chunks(m, x, [1] * 40)
+		prefill_then_one = _run_chunks(m, x, [11] + [1] * 29)
+		mixed = _run_chunks(m, x, [1, 4, 7, 13, 15])
+	assert torch.allclose(by_one, full, atol=1e-5)
+	assert torch.allclose(prefill_then_one, full, atol=1e-5)
+	assert torch.allclose(mixed, full, atol=1e-5)
+
+
+@pytest.mark.parametrize("kind", ["baseline", "lumen_fixed", "lumen_entropy"])
+def test_generate_cached_matches_uncached_greedy(kind):
+	if kind == "baseline":
+		cfg = tiny_cfg(model_type="baseline", use_qk_norm=True)
+	elif kind == "lumen_fixed":
+		cfg = tiny_cfg(use_context_memory=True, context_chunk_size=3, use_router=True, use_qk_norm=True)
+	else:
+		cfg = tiny_cfg(
+			patcher="entropy", entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
+			use_context_memory=True, context_chunk_size=3, use_router=True,
+		)
+	m = build_model(cfg).eval()
+	a = generate(m, b"Hello world", max_new=30, temperature=0.0, stop_byte=None, use_cache=True)
+	b = generate(m, b"Hello world", max_new=30, temperature=0.0, stop_byte=None, use_cache=False)
+	assert a == b and len(a) == 30
+
+
+@pytest.mark.parametrize("kind", ["baseline", "lumen_fixed", "lumen_entropy"])
+def test_generate_runs_and_respects_length(kind):
+	if kind == "baseline":
+		cfg = tiny_cfg(model_type="baseline")
+	elif kind == "lumen_fixed":
+		cfg = tiny_cfg(use_context_memory=True, context_chunk_size=4, use_router=True)
+	else:
+		cfg = tiny_cfg(
+			patcher="entropy", entropy_threshold=7.95, max_patch_size=5,
+			use_context_memory=True, context_chunk_size=4, use_router=True,
+		)
+	m = build_model(cfg)
+	out = generate(m, b"hi", max_new=70, stop_byte=None)  # exceeds max_seq_len=64
 	assert isinstance(out, bytes) and len(out) == 70
+
+
+@pytest.mark.parametrize("kind", ["baseline", "lumen_fixed", "lumen_entropy"])
+def test_cache_reset_matches_fresh_forward(kind):
+	if kind == "baseline":
+		cfg = tiny_cfg(model_type="baseline")
+	elif kind == "lumen_fixed":
+		cfg = tiny_cfg(use_context_memory=True, context_chunk_size=3, use_router=True)
+	else:
+		cfg = tiny_cfg(
+			patcher="entropy", entropy_threshold=7.95, max_patch_size=5,
+			use_context_memory=True, context_chunk_size=3, use_router=True,
+		)
+	m = build_model(cfg).eval()
+	x1 = torch.randint(0, 256, (1, 24))
+	x2 = torch.randint(0, 256, (1, 28))
+	with torch.no_grad():
+		cache = m.init_cache()
+		m.forward_cached(x1, cache)
+		cache.reset()
+		y_cached = torch.cat([m.forward_cached(x2[:, :7], cache), m.forward_cached(x2[:, 7:], cache)], dim=1)
+		y_full = m(x2)
+	assert torch.allclose(y_cached, y_full, atol=1e-5)

@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, RMSNorm, RotaryEmbedding, patch_block_mask, sliding_block_mask, sliding_causal_mask
+from .common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteDecoder(nn.Module):
@@ -51,4 +51,28 @@ class ByteDecoder(nn.Module):
 			else:
 				h = layer(h, mask=mask, ctx=ctx, ctx_mask=ctx_mask, block_mask=bm, ctx_block_mask=ctx_bm)
 
+		return self.lm_head(self.norm(h))
+
+	def append_concepts(self, concepts: torch.Tensor, cross_kv: list[KVCache]) -> None:
+		"""Project new concepts [B, K, d_core] once and append to each decoder layer's cross-KV cache."""
+		for layer, ckv in zip(self.layers, cross_kv):
+			layer.cross.append_kv(concepts, ckv)
+
+	def forward_cached(
+		self, h_bytes: torch.Tensor, self_kv: list[KVCache], cross_kv: list[KVCache],
+		pos_offset: int, ctx_mask: torch.Tensor | None = None
+	) -> torch.Tensor:
+		"""Incremental byte decoder: h_bytes [B, L, d_lang] -> logits [B, L, 256]."""
+		_, L, _ = h_bytes.shape
+		window = self.cfg.local_window
+		mask = None
+		if L > 1 and (pos_offset > 0 or (window > 0 and L > window)):
+			kv_start = max(0, pos_offset - window + 1) if window > 0 else 0
+			mask = chunk_causal_mask(L, pos_offset + L - kv_start, pos_offset, kv_start, window, h_bytes.device)
+		h = h_bytes
+		for layer, skv, ckv in zip(self.layers, self_kv, cross_kv):
+			h = layer.forward_cached(
+				h, skv, pos_offset, window=window, mask=mask,
+				cross_cache=ckv, ctx_mask=ctx_mask
+			)
 		return self.lm_head(self.norm(h))
