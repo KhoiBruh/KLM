@@ -160,3 +160,46 @@ def test_cache_reset_matches_fresh_forward(kind):
 		y_cached = torch.cat([m.forward_cached(x2[:, :7], cache), m.forward_cached(x2[:, 7:], cache)], dim=1)
 		y_full = m(x2)
 	assert torch.allclose(y_cached, y_full, atol=1e-5)
+
+
+@pytest.mark.parametrize("patcher", ["fixed", "entropy"])
+@pytest.mark.parametrize("decoder_mode", ["direct", "cross"])
+@pytest.mark.parametrize("router_threshold", [0.0, 0.5])
+def test_kv_cache_and_causality_lumen_v2(patcher, decoder_mode, router_threshold):
+	"""LUMEN v2 (exact shift, direct/cross decoder, residual loop, CM loop 0, monotonic MoR)."""
+	cfg = tiny_cfg(
+		patcher=patcher, entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
+		decoder_mode=decoder_mode, decoder_shift="exact",
+		core_residual_loop=True, beta_init=0.1,
+		use_context_memory=True, context_chunk_size=3, context_all_loops=False,
+		use_router=True, router_mode="monotonic", router_threshold=router_threshold,
+		local_window=12, core_window=4, enc_layers=2, dec_layers=2, core_layers=2, n_loops=4,
+	)
+	m = build_model(cfg).eval()
+	B = 1 if patcher == "entropy" else 2
+	x = torch.randint(0, 256, (B, 40))
+
+	# 1. Strict byte-level causality check
+	for t in (0, 3, 4, 15, 29, 39):
+		x2 = x.clone()
+		x2[:, t] = (x2[:, t] + 1) % 256
+		with torch.no_grad():
+			a, b = m(x), m(x2)
+		assert torch.allclose(a[:, :t], b[:, :t], atol=1e-5), f"future byte leaked at t={t}"
+		assert not torch.allclose(a[:, t:], b[:, t:]), f"byte t={t} had no effect"
+
+	# 2. KV-cache exact match (byte-by-byte, prefill+byte-by-byte, arbitrary chunks)
+	with torch.no_grad():
+		full = m(x)
+		by_one = _run_chunks(m, x, [1] * 40)
+		prefill_one = _run_chunks(m, x, [11] + [1] * 29)
+		mixed = _run_chunks(m, x, [1, 3, 6, 13, 17])
+	assert torch.allclose(by_one, full, atol=1e-5)
+	assert torch.allclose(prefill_one, full, atol=1e-5)
+	assert torch.allclose(mixed, full, atol=1e-5)
+
+	# 3. Greedy generate cached == uncached (for B=1)
+	if B == 1:
+		g_c = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=True)
+		g_u = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=False)
+		assert g_c == g_u and len(g_c) == 24

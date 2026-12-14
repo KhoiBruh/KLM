@@ -1,0 +1,65 @@
+# LUMEN v2 40M (~40.39M params, n_loops=6) with full refined architecture:
+# - Exact causal boundary shift (decoder_shift="exact": zero 1-byte lag at patch/word boundaries)
+# - O(T) direct concept injection decoder (decoder_mode="direct": removes unpositioned cross-attn)
+# - Asymmetric Language I/O (enc=2, dec=4 @ d_lang=512) + Heavy Residual Core (d_core=704, 3L, R=6)
+# - True residual core loop (core_residual_loop=true, beta_init=0.1)
+# - ContextMemory at loop 0 only (context_all_loops=false, 6x faster)
+# - Monotonic survival MoR HaltingRouter (router_mode="monotonic", loop 0 always active)
+# - BLT Entropy Patcher (thr=2.5b, compiled frozen byte LM, 704 = 11*64 aligned concept buffer)
+# Directly comparable to configs/baseline_40m.toml (39.99M) and configs/lumen_40m_blt.toml (39.94M).
+[model]
+model_type = "lumen"
+d_lang = 512
+n_heads_lang = 8
+enc_layers = 2
+dec_layers = 4
+local_window = 512
+patcher = "entropy"
+patch_size = 4
+entropy_threshold = 2.5
+entropy_delta = 0.0
+max_patch_size = 16
+entropy_max_concepts = 704
+entropy_model_config = "configs/baseline_nano_matched.toml"
+entropy_model_ckpt = "runs/baseline_nano_matched/model.safetensors"
+pooler = "attn"
+decoder_mode = "direct"
+decoder_shift = "exact"
+use_qk_norm = true
+use_flex_attention = true
+d_core = 704
+n_heads_core = 11
+core_layers = 3
+n_loops = 6
+beta_init = 0.1
+core_residual_loop = true
+use_context_memory = true
+context_chunk_size = 64
+context_all_loops = false
+memory_gate_init = 0.1
+use_router = true
+router_mode = "monotonic"
+router_ponder_weight = 1e-3
+router_balance_weight = 1e-2
+router_target_depth = 4.5
+max_seq_len = 4096
+
+[train]
+dataset = "fineweb-edu"
+train_bytes = 1_000_000_000
+val_bytes = 5_000_000
+seq_len = 2048
+batch_size = 8
+grad_accum = 4
+steps = 1600
+warmup = 160
+learn_rate = 2.5e-3
+weight_decay = 0.05
+lr_schedule = "wsd"
+cooldown_ratio = 0.35
+grad_ckpt = true
+compile = true
+eval_every = 200
+eval_batches = 40
+save_every = 800
+out_dir = "runs/lumen_40m_v2"

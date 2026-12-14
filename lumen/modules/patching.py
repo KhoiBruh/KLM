@@ -26,6 +26,14 @@ class FixedPatcher(nn.Module):
 		self.num_patches(T)
 		return torch.arange(T, device=x.device) // self.P
 
+	def patch_ids_and_avail(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+		"""Returns (patch_ids [T], avail [T]) where avail[t] = (t + 1) // P (exact causal boundary)."""
+		T = x.shape[1]
+		self.num_patches(T)
+		pids = torch.arange(T, device=x.device) // self.P
+		avail = torch.arange(1, T + 1, device=x.device) // self.P
+		return pids, avail
+
 
 class EntropyPatcher(nn.Module):
 	"""BLT-style causal entropy boundary patcher (stage 5).
@@ -78,47 +86,62 @@ class EntropyPatcher(nn.Module):
 		self.ent_lm.eval()
 		return self
 
+	def compile_ent_lm(self):
+		"""Compile the frozen entropy byte LM without registering a duplicate submodule."""
+		self.__dict__["_compiled_ent_lm"] = torch.compile(self.ent_lm)
+
 	@torch.compiler.disable
 	@torch.no_grad()
-	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
-		"""Compute strictly causal per-sample patch_ids of shape [B, T]."""
+	def patch_ids_and_avail(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+		"""Compute strictly causal (patch_ids [B, T], avail [B, T]).
+
+		avail[b, t] = pid[b, t+1] (using H_{t+1} from ent_lm(x)[:, t], strictly causal in x[:, :t+1]).
+		"""
 		B, T = x.shape
 		device = x.device
-		if T == 1:
-			return torch.zeros(B, 1, device=device, dtype=torch.long)
+		compiled = self.__dict__.get("_compiled_ent_lm")
+		ent_fn = compiled if compiled is not None else self.ent_lm
+		logits = ent_fn(x).float()
+		log_p = F.log_softmax(logits, dim=-1)  # [B, T, 256]: index s predicts byte s+1
+		H_all = -(log_p.exp() * log_p).sum(dim=-1) / math.log(2.0)  # [B, T] -> H_1 .. H_T
 
-		# ent_lm(x)[:, s] predicts x[:, s+1] using x[:, :s+1] => H_t uses logits[:, t-1].
-		logits = self.ent_lm(x).float()
-		log_p = F.log_softmax(logits[:, :-1], dim=-1)  # [B, T-1, 256]
-		H = -(log_p.exp() * log_p).sum(dim=-1) / math.log(2.0)  # [B, T-1] in bits
-
-		trig = H > self.threshold  # [B, T-1] for t = 1..T-1
-		if self.delta > 0.0 and T > 2:
-			jump = (H[:, 1:] - H[:, :-1]) > self.delta
+		trig = H_all > self.threshold  # [B, T] for t = 1..T
+		if self.delta > 0.0 and T > 1:
+			jump = (H_all[:, 1:] - H_all[:, :-1]) > self.delta
 			trig[:, 1:] = trig[:, 1:] | jump
 
-		# Enforce max_patch_size strictly causally in O(1) GPU ops via cummax.
-		base_start = torch.zeros(B, T, device=device, dtype=torch.bool)
+		base_start = torch.zeros(B, T + 1, device=device, dtype=torch.bool)
 		base_start[:, 0] = True
 		base_start[:, 1:] = trig
 		max_p = self.max_patch_size
-		if max_p >= T:
+		if max_p >= T + 1:
 			is_start = base_start
 		else:
-			idx = torch.arange(T, device=device)[None, :].expand(B, T)
+			idx = torch.arange(T + 1, device=device)[None, :].expand(B, T + 1)
 			last_trig = torch.where(base_start, idx, 0).cummax(dim=1).values
 			dist = idx - last_trig
 			is_start = base_start | ((dist > 0) & (dist % max_p == 0))
 
-		pids = is_start.long().cumsum(dim=1) - 1  # [B, T], 0-indexed
+		pids_ext = is_start.long().cumsum(dim=1) - 1  # [B, T+1]
 		if self.max_concepts > 0:
-			pids = pids.clamp(max=self.max_concepts - 1)
+			pids_ext = pids_ext.clamp(max=self.max_concepts - 1)
 
+		pids = pids_ext[:, :-1]
+		avail = pids_ext[:, 1:]
 		self._last_stats = dict(
 			avg_patch_len=float(T / (pids[:, -1].float().mean().item() + 1.0)),
 			max_concepts=float(pids.max().item() + 1),
-			entropy_mean=float(H.mean().item()),
+			entropy_mean=float(H_all[:, :-1].mean().item()) if T > 1 else float(H_all.mean().item()),
 		)
+		return pids, avail
+
+	@torch.compiler.disable
+	@torch.no_grad()
+	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
+		"""Compute strictly causal per-sample patch_ids of shape [B, T]."""
+		if x.shape[1] == 1:
+			return torch.zeros(x.shape[0], 1, device=x.device, dtype=torch.long)
+		pids, _ = self.patch_ids_and_avail(x)
 		return pids
 
 	def health_stats(self) -> dict[str, float]:
@@ -126,6 +149,29 @@ class EntropyPatcher(nn.Module):
 
 	def init_cache(self) -> EntropyPatcherCache:
 		return EntropyPatcherCache(self.ent_lm.init_cache())
+
+	@torch.no_grad()
+	def patch_ids_and_avail_cached(
+		self, x: torch.Tensor, cache: EntropyPatcherCache
+	) -> tuple[list[int], list[int]]:
+		"""Incrementally compute strictly causal (patch_ids, avail) lists for x [1, L]."""
+		pids = self.patch_ids_cached(x, cache)
+		# Peek pid for next byte t_next = cache.byte_pos without mutating cache.
+		t_next = cache.byte_pos
+		h_next = cache.pending_H
+		trig_next = h_next > self.threshold
+		if self.delta > 0.0 and cache.prev_H is not None and (h_next - cache.prev_H) > self.delta:
+			trig_next = True
+		if trig_next:
+			is_start_next = True
+		else:
+			dist = t_next - cache.last_trig
+			is_start_next = (dist > 0) and (dist % self.max_patch_size == 0)
+		avail_last = cache.last_pid + (1 if is_start_next else 0)
+		if self.max_concepts > 0 and avail_last >= self.max_concepts:
+			avail_last = self.max_concepts - 1
+		avail = pids[1:] + [avail_last]
+		return pids, avail
 
 	@torch.no_grad()
 	def patch_ids_cached(self, x: torch.Tensor, cache: EntropyPatcherCache) -> list[int]:

@@ -1,49 +1,90 @@
-"""Causal byte decoder; cross-attends to concepts shifted by one patch."""
+"""Causal byte decoder; fuses shifted latent concepts via O(T) direct injection or cross-attention."""
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
+from .common import Block, GatedResidual, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteDecoder(nn.Module):
 	def __init__(self, cfg):
 		super().__init__()
 		self.cfg = cfg
+		self.mode = cfg.decoder_mode
+		self.shift = cfg.decoder_shift
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
-		self.layers = nn.ModuleList(
-			Block(d, cfg.n_heads_lang, rope, cross_dim=cfg.d_core, qk_norm=cfg.use_qk_norm)
-			for _ in range(cfg.dec_layers)
-		)
+		if self.mode == "direct":
+			self.layers = nn.ModuleList(
+				Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
+				for _ in range(cfg.dec_layers)
+			)
+			self.to_lang = nn.Linear(cfg.d_core, d, bias=False)
+			self.concept_gate = GatedResidual(d, init=0.5)
+		elif self.mode == "cross":
+			self.layers = nn.ModuleList(
+				Block(d, cfg.n_heads_lang, rope, cross_dim=cfg.d_core, qk_norm=cfg.use_qk_norm)
+				for _ in range(cfg.dec_layers)
+			)
+			self.to_lang = None
+			self.concept_gate = None
+		else:
+			raise ValueError(f"unknown decoder_mode {self.mode}")
 		self.bos = nn.Parameter(torch.zeros(1, 1, cfg.d_core))
 		self.norm = RMSNorm(d)
 		self.lm_head = nn.Linear(d, cfg.vocab_size, False)
 		self.grad_ckpt = False
 
-	def forward(self, h_bytes, concepts, patch_ids):
-		"""h_bytes [B,T,d_lang], concepts [B,C,d_core], patch_ids [T] -> logits [B,T,256].
+	def forward(self, h_bytes, concepts, patch_ids, avail=None):
+		"""h_bytes [B,T,d_lang], concepts [B,C,d_core], patch_ids/avail -> logits [B,T,256].
 
-		Byte t (in patch i) sees ctx[0..i] where ctx = [bos, c_0, ..., c_{C-2}],
-		i.e. only concepts of patches strictly before i.
+		In shift='patch': ctx = [bos, c_0, ..., c_{C-2}], byte t uses avail=patch_ids[t].
+		In shift='exact': ctx = [bos, c_0, ..., c_{C-1}], byte t uses avail=(t+1)//P or pid[t+1]
+		(strictly causal: last byte of patch i sees c_i when predicting first byte of patch i+1).
 		"""
 		B, T, _ = h_bytes.shape
-		ctx = torch.cat(
-			[self.bos.expand(B, -1, -1).to(concepts.dtype),
-			 concepts[:, :-1]],
-			1
-		)  # [B, C, d_core]
-		C = ctx.shape[1]
-		if patch_ids.ndim == 1:
-			ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= patch_ids[:, None]
-			ctx_bm = patch_block_mask(B, self.cfg.n_heads_lang, T, C, self.cfg.patch_size, h_bytes.device) if self.cfg.use_flex_attention else None
+		if avail is None:
+			avail = patch_ids
+		if self.shift == "exact":
+			ctx = torch.cat(
+				[self.bos.expand(B, -1, -1).to(concepts.dtype), concepts],
+				1
+			)  # [B, C+1, d_core]
 		else:
-			ctx_mask = (torch.arange(C, device=ctx.device)[None, None, :] <= patch_ids[:, :, None]).unsqueeze(1)
-			ctx_bm = None
+			ctx = torch.cat(
+				[self.bos.expand(B, -1, -1).to(concepts.dtype), concepts[:, :-1]],
+				1
+			)  # [B, C, d_core]
+
 		mask = sliding_causal_mask(T, self.cfg.local_window, h_bytes.device)
 		bm = sliding_block_mask(B, self.cfg.n_heads_lang, T, self.cfg.local_window, h_bytes.device) if self.cfg.use_flex_attention else None
+
+		if self.mode == "direct":
+			if avail.ndim == 1:
+				c_per_byte = ctx[:, avail]
+			else:
+				c_per_byte = torch.gather(ctx, 1, avail.unsqueeze(-1).expand(-1, -1, ctx.shape[-1]))
+			h = self.concept_gate(h_bytes, self.to_lang(c_per_byte))
+			for layer in self.layers:
+				if self.grad_ckpt and self.training:
+					h = checkpoint(layer, h, mask, False, None, None, bm, None, use_reentrant=False)
+				else:
+					h = layer(h, mask=mask, block_mask=bm)
+			return self.lm_head(self.norm(h))
+
+		C = ctx.shape[1]
+		if avail.ndim == 1:
+			ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= avail[:, None]
+			if self.cfg.use_flex_attention and self.shift == "patch":
+				ctx_bm = patch_block_mask(B, self.cfg.n_heads_lang, T, C, self.cfg.patch_size, h_bytes.device)
+			else:
+				ctx_bm = None
+		else:
+			ctx_mask = (torch.arange(C, device=ctx.device)[None, None, :] <= avail[:, :, None]).unsqueeze(1)
+			ctx_bm = None
+
 		h = h_bytes
 		for layer in self.layers:
 			if self.grad_ckpt and self.training:
@@ -59,8 +100,8 @@ class ByteDecoder(nn.Module):
 			layer.cross.append_kv(concepts, ckv)
 
 	def forward_cached(
-		self, h_bytes: torch.Tensor, self_kv: list[KVCache], cross_kv: list[KVCache],
-		pos_offset: int, ctx_mask: torch.Tensor | None = None
+		self, h_bytes: torch.Tensor, self_kv: list[KVCache], cross_kv: list[KVCache] | None,
+		pos_offset: int, ctx_mask: torch.Tensor | None = None, c_lang: torch.Tensor | None = None
 	) -> torch.Tensor:
 		"""Incremental byte decoder: h_bytes [B, L, d_lang] -> logits [B, L, 256]."""
 		_, L, _ = h_bytes.shape
@@ -69,6 +110,13 @@ class ByteDecoder(nn.Module):
 		if L > 1 and (pos_offset > 0 or (window > 0 and L > window)):
 			kv_start = max(0, pos_offset - window + 1) if window > 0 else 0
 			mask = chunk_causal_mask(L, pos_offset + L - kv_start, pos_offset, kv_start, window, h_bytes.device)
+
+		if self.mode == "direct":
+			h = self.concept_gate(h_bytes, c_lang)
+			for layer, skv in zip(self.layers, self_kv):
+				h = layer.forward_cached(h, skv, pos_offset, window=window, mask=mask)
+			return self.lm_head(self.norm(h))
+
 		h = h_bytes
 		for layer, skv, ckv in zip(self.layers, self_kv, cross_kv):
 			h = layer.forward_cached(

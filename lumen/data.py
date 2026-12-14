@@ -12,14 +12,17 @@ DOC_SEP = b"\x00"
 DATASETS = {
 	"tinystories": dict(path="roneneldan/TinyStories", name=None, field="text"),
 	"fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", field="text"),
+	"python-code": dict(path="Nan-Do/code-search-net-python", name=None, field="code"),
 }
 
 
 def prepare(dataset: str, data_dir: str, train_bytes: int, val_bytes: int) -> tuple[Path, Path]:
-	"""Stream the dataset and write val.bin (first val_bytes) and train.bin. Idempotent."""
+	"""Stream the dataset and write val.bin (first val_bytes) and optionally train.bin. Idempotent."""
 	out = Path(data_dir) / dataset
 	train_p, val_p = out / "train.bin", out / "val.bin"
-	if train_p.exists() and val_p.exists():
+	need_val = val_bytes > 0 and not val_p.exists()
+	need_train = train_bytes > 0 and not train_p.exists()
+	if not need_val and not need_train:
 		return train_p, val_p
 
 	from datasets import load_dataset
@@ -27,7 +30,11 @@ def prepare(dataset: str, data_dir: str, train_bytes: int, val_bytes: int) -> tu
 	spec = DATASETS[dataset]
 	out.mkdir(parents=True, exist_ok=True)
 	ds = load_dataset(spec["path"], spec["name"], split="train", streaming=True)
-	targets = [(val_p, val_bytes), (train_p, train_bytes)]
+	targets = []
+	if need_val:
+		targets.append((val_p, val_bytes))
+	if need_train:
+		targets.append((train_p, train_bytes))
 	it = iter(ds)
 
 	for path, budget in targets:
@@ -37,7 +44,10 @@ def prepare(dataset: str, data_dir: str, train_bytes: int, val_bytes: int) -> tu
 		with open(tmp, "wb") as f:
 			buf = []
 			for ex in it:
-				b = ex[spec["field"]].encode("utf-8") + DOC_SEP
+				text = ex[spec["field"]]
+				if not text:
+					continue
+				b = text.encode("utf-8") + DOC_SEP
 				buf.append(b)
 				written += len(b)
 				if len(buf) >= 4096:

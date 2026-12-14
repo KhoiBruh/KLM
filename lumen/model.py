@@ -31,13 +31,20 @@ class LumenCache:
 		self.enc_kv: list[KVCache] = [KVCache(cfg.max_seq_len) for _ in range(cfg.enc_layers)]
 		self.core_cache: CoreCache = model.core.init_cache()
 		self.dec_self_kv: list[KVCache] = [KVCache(cfg.max_seq_len) for _ in range(cfg.dec_layers)]
-		self.dec_cross_kv: list[KVCache] = [KVCache(model.core.rope_max + 1) for _ in range(cfg.dec_layers)]
+		self.dec_cross_kv: list[KVCache] | None = (
+			[KVCache(model.core.rope_max + 1) for _ in range(cfg.dec_layers)]
+			if model.decoder.mode == "cross" else None
+		)
+		self.concept_lang_cap: int = model.core.rope_max + 1
+		self.concept_lang: torch.Tensor | None = None
+		self.n_concepts: int = 0
 		self.ent_cache: EntropyPatcherCache | None = (
 			model.patcher.init_cache() if isinstance(model.patcher, EntropyPatcher) else None
 		)
 		self.bos_initialized: bool = False
 		self.byte_pos: int = 0
 		self.cur_patch_id: int = 0
+		self.completed_patches: int = 0
 		self.patch_buf: list[torch.Tensor] = []
 
 	def reset(self):
@@ -46,13 +53,16 @@ class LumenCache:
 		self.core_cache.reset()
 		for c in self.dec_self_kv:
 			c.reset()
-		for c in self.dec_cross_kv:
-			c.reset()
+		if self.dec_cross_kv is not None:
+			for c in self.dec_cross_kv:
+				c.reset()
 		if self.ent_cache is not None:
 			self.ent_cache.reset()
+		self.n_concepts = 0
 		self.bos_initialized = False
 		self.byte_pos = 0
 		self.cur_patch_id = 0
+		self.completed_patches = 0
 		self.patch_buf.clear()
 
 
@@ -76,13 +86,17 @@ class LumenModel(nn.Module):
 
 	def forward(self, x: torch.Tensor, return_aux: bool = False):
 		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
-		patch_ids = self.patcher.patch_ids(x)
+		if self.decoder.shift == "exact":
+			patch_ids, avail = self.patcher.patch_ids_and_avail(x)
+		else:
+			patch_ids = self.patcher.patch_ids(x)
+			avail = patch_ids
 		h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
 		if return_aux:
 			h, aux = self.core(h0, return_aux=True)
-			return self.decoder(h_bytes, h, patch_ids), aux
+			return self.decoder(h_bytes, h, patch_ids, avail=avail), aux
 		h = self.core(h0)
-		return self.decoder(h_bytes, h, patch_ids)
+		return self.decoder(h_bytes, h, patch_ids, avail=avail)
 
 	def init_cache(self) -> LumenCache:
 		return LumenCache(self)
@@ -92,6 +106,146 @@ class LumenModel(nn.Module):
 		cache.patch_buf.clear()
 		return self.encoder.pool_patch(patch_h)
 
+	def _push_concepts_to_decoder(self, concepts: torch.Tensor, cache: LumenCache) -> None:
+		if self.decoder.mode == "direct":
+			c_lang = self.decoder.to_lang(concepts)
+			B, K, D = c_lang.shape
+			end = cache.n_concepts + K
+			if (
+				cache.concept_lang is None
+				or cache.concept_lang.shape[0] != B
+				or cache.concept_lang.dtype != c_lang.dtype
+				or cache.concept_lang.device != c_lang.device
+			):
+				cache.concept_lang = torch.empty((B, cache.concept_lang_cap, D), device=c_lang.device, dtype=c_lang.dtype)
+			cache.concept_lang[:, cache.n_concepts:end] = c_lang
+			cache.n_concepts = end
+		else:
+			self.decoder.append_concepts(concepts, cache.dec_cross_kv)
+			cache.n_concepts += concepts.shape[1]
+
+	def _forward_cached_exact(self, x: torch.Tensor, h_bytes: torch.Tensor, cache: LumenCache) -> torch.Tensor:
+		"""Incremental forward for decoder_shift='exact' (zero boundary lag)."""
+		_, L = x.shape
+		pos = cache.byte_pos
+		n_done = cache.completed_patches
+
+		if cache.ent_cache is None:
+			P = self.cfg.patch_size
+			if L == 1:
+				avail_0 = (pos + 1) // P
+				cache.patch_buf.append(h_bytes)
+				if avail_0 > n_done:
+					h0 = self._close_buffered_patch(cache)
+					c = self.core.forward_cached(h0, cache.core_cache)
+					self._push_concepts_to_decoder(c, cache)
+					cache.completed_patches = avail_0
+				avail_t = None
+				max_avail = avail_0
+			else:
+				a_end = (pos + L) // P
+				if a_end == n_done:
+					cache.patch_buf.append(h_bytes)
+				else:
+					completed_h0s: list[torch.Tensor] = []
+					split_open = a_end * P - pos
+					if cache.patch_buf:
+						first_end = (n_done + 1) * P - pos
+						patch_h = torch.cat(cache.patch_buf + [h_bytes[:, :first_end]], dim=1)
+						cache.patch_buf.clear()
+						completed_h0s.append(self.encoder.pool_patch(patch_h))
+						n_done += 1
+						rem_start = first_end
+					else:
+						rem_start = 0
+
+					n_full = a_end - n_done
+					if n_full > 0:
+						completed_h0s.append(self.encoder.pool_fixed_patches(h_bytes[:, rem_start:split_open], P))
+						n_done = a_end
+
+					if split_open < L:
+						cache.patch_buf = [h_bytes[:, split_open:]]
+
+					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
+					c_new = self.core.forward_cached(h0_new, cache.core_cache)
+					self._push_concepts_to_decoder(c_new, cache)
+					cache.completed_patches = a_end
+
+				avail_t = torch.arange(pos + 1, pos + L + 1, device=x.device) // P
+				max_avail = a_end
+		else:
+			pid_list, avail_list = self.patcher.patch_ids_and_avail_cached(x, cache.ent_cache)
+			if L == 1:
+				avail_0 = avail_list[0]
+				cache.patch_buf.append(h_bytes)
+				if avail_0 > n_done:
+					h0 = self._close_buffered_patch(cache)
+					c = self.core.forward_cached(h0, cache.core_cache)
+					self._push_concepts_to_decoder(c, cache)
+					cache.completed_patches = avail_0
+				avail_t = None
+				max_avail = avail_0
+			else:
+				a_end = avail_list[-1]
+				if a_end == n_done:
+					cache.patch_buf.append(h_bytes)
+				else:
+					completed_h0s = []
+					split_open = L
+					while split_open > 0 and pid_list[split_open - 1] == a_end:
+						split_open -= 1
+
+					if cache.patch_buf:
+						first_end = 0
+						while first_end < split_open and pid_list[first_end] == n_done:
+							first_end += 1
+						patch_h = torch.cat(cache.patch_buf + [h_bytes[:, :first_end]], dim=1)
+						cache.patch_buf.clear()
+						completed_h0s.append(self.encoder.pool_patch(patch_h))
+						n_done += 1
+						rem_start = first_end
+					else:
+						rem_start = 0
+
+					n_mid = a_end - n_done
+					if n_mid > 0:
+						rel_pids = torch.tensor(
+							[p - n_done for p in pid_list[rem_start:split_open]],
+							device=x.device, dtype=torch.long
+						).unsqueeze(0)
+						completed_h0s.append(
+							self.encoder.pool_variable_patches(h_bytes[:, rem_start:split_open], rel_pids, n_mid)
+						)
+						n_done = a_end
+
+					if split_open < L:
+						cache.patch_buf = [h_bytes[:, split_open:]]
+
+					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
+					c_new = self.core.forward_cached(h0_new, cache.core_cache)
+					self._push_concepts_to_decoder(c_new, cache)
+					cache.completed_patches = a_end
+
+				avail_t = torch.tensor(avail_list, device=x.device, dtype=torch.long)
+				max_avail = a_end
+
+		if self.decoder.mode == "direct":
+			if L == 1:
+				c_lang = cache.concept_lang[:, max_avail : max_avail + 1]
+			else:
+				c_lang = cache.concept_lang[:, avail_t]
+			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, None, pos, c_lang=c_lang)
+		else:
+			ctx_mask = None
+			if L > 1 and max_avail > 0:
+				c_ctx = max_avail + 1
+				ctx_mask = torch.arange(c_ctx, device=x.device)[None, :] <= avail_t[:, None]
+			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, cache.dec_cross_kv, pos, ctx_mask=ctx_mask)
+
+		cache.byte_pos = pos + L
+		return logits
+
 	def forward_cached(self, x: torch.Tensor, cache: LumenCache) -> torch.Tensor:
 		"""Incremental forward: x [B, L] -> logits [B, L, 256], updating cache in place."""
 		B, L = x.shape
@@ -100,10 +254,14 @@ class LumenModel(nn.Module):
 
 		if not cache.bos_initialized:
 			bos = self.decoder.bos.expand(B, -1, -1).to(h_bytes.dtype)
-			self.decoder.append_concepts(bos, cache.dec_cross_kv)
+			self._push_concepts_to_decoder(bos, cache)
 			cache.bos_initialized = True
 
+		if self.decoder.shift == "exact":
+			return self._forward_cached_exact(x, h_bytes, cache)
+
 		ctx_mask = None
+		avail_t = None
 		if cache.ent_cache is None:
 			P = self.cfg.patch_size
 			if L == 1:
@@ -111,7 +269,7 @@ class LumenModel(nn.Module):
 				if pid > cache.cur_patch_id:
 					h0 = self._close_buffered_patch(cache)
 					c = self.core.forward_cached(h0, cache.core_cache)
-					self.decoder.append_concepts(c, cache.dec_cross_kv)
+					self._push_concepts_to_decoder(c, cache)
 					cache.cur_patch_id = pid
 				cache.patch_buf.append(h_bytes)
 			else:
@@ -148,12 +306,12 @@ class LumenModel(nn.Module):
 				if completed_h0s:
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
 					c_new = self.core.forward_cached(h0_new, cache.core_cache)
-					self.decoder.append_concepts(c_new, cache.dec_cross_kv)
+					self._push_concepts_to_decoder(c_new, cache)
 
+				avail_t = torch.arange(pos, pos + L, device=x.device) // P
 				if cache.cur_patch_id > 0:
 					c_ctx = cache.cur_patch_id + 1
-					pids_t = torch.arange(pos, pos + L, device=x.device) // P
-					ctx_mask = torch.arange(c_ctx, device=x.device)[None, :] <= pids_t[:, None]
+					ctx_mask = torch.arange(c_ctx, device=x.device)[None, :] <= avail_t[:, None]
 		else:
 			pid_list = self.patcher.patch_ids_cached(x, cache.ent_cache)
 			if L == 1:
@@ -161,7 +319,7 @@ class LumenModel(nn.Module):
 				if pid > cache.cur_patch_id:
 					h0 = self._close_buffered_patch(cache)
 					c = self.core.forward_cached(h0, cache.core_cache)
-					self.decoder.append_concepts(c, cache.dec_cross_kv)
+					self._push_concepts_to_decoder(c, cache)
 					cache.cur_patch_id = pid
 				cache.patch_buf.append(h_bytes)
 			else:
@@ -207,14 +365,22 @@ class LumenModel(nn.Module):
 				if completed_h0s:
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
 					c_new = self.core.forward_cached(h0_new, cache.core_cache)
-					self.decoder.append_concepts(c_new, cache.dec_cross_kv)
+					self._push_concepts_to_decoder(c_new, cache)
 
+				avail_t = torch.tensor(pid_list, device=x.device, dtype=torch.long)
 				if cache.cur_patch_id > 0:
 					c_ctx = cache.cur_patch_id + 1
-					pids_t = torch.tensor(pid_list, device=x.device, dtype=torch.long)
-					ctx_mask = torch.arange(c_ctx, device=x.device)[None, :] <= pids_t[:, None]
+					ctx_mask = torch.arange(c_ctx, device=x.device)[None, :] <= avail_t[:, None]
 
-		logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, cache.dec_cross_kv, pos, ctx_mask=ctx_mask)
+		if self.decoder.mode == "direct":
+			if L == 1:
+				c_lang = cache.concept_lang[:, cache.cur_patch_id : cache.cur_patch_id + 1]
+			else:
+				c_lang = cache.concept_lang[:, avail_t]
+			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, None, pos, c_lang=c_lang)
+		else:
+			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, cache.dec_cross_kv, pos, ctx_mask=ctx_mask)
+
 		cache.byte_pos = pos + L
 		return logits
 

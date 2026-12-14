@@ -83,6 +83,8 @@ def main():
 			os.environ["CC"] = cl
 
 	fwd = torch.compile(model) if tc.compile else model
+	if tc.compile and hasattr(getattr(model, "patcher", None), "compile_ent_lm"):
+		model.patcher.compile_ent_lm()
 	opts = build_optimizers(model, tc.learn_rate, tc.weight_decay)
 	ema = None
 	if tc.ema_decay > 0:
@@ -174,6 +176,9 @@ def main():
 				tb.add_scalar("val/bpb", val, step)
 
 		if step == tc.steps:
+			el = time.time() - t0
+			log.writerow([step, step * bytes_per_step, step * bytes_per_step * fpb, bpb(run_ce) if run_ce is not None else "", val, f, round(el, 1)])
+			log_f.flush()
 			break
 
 		for _ in range(tc.grad_accum):

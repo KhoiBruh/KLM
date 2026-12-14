@@ -27,6 +27,8 @@ class ModelConfig:
 	entropy_model_config: str = ""  # TOML path for frozen byte LM; "" = tiny built-in LM
 	entropy_model_ckpt: str = ""  # safetensors checkpoint for frozen byte LM
 	pooler: str = "attn"  # "attn" (weighted pool) | "flatten" (concat+linear, fixed patches only)
+	decoder_mode: str = "cross"  # "cross" (global cross-attn) | "direct" (O(T) gated concept injection)
+	decoder_shift: str = "patch"  # "patch" (t//P) | "exact" ((t+1)//P or pid[t+1], zero boundary lag)
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
@@ -37,6 +39,7 @@ class ModelConfig:
 	core_layers: int = 2  # layers in the shared block
 	n_loops: int = 4  # R
 	beta_init: float = 1.0
+	core_residual_loop: bool = False  # True: h = h + delta (preserves residual stream magnitude)
 	ffn_mult: float = 8 / 3
 
 	# Optional modules (stages 2-5)
@@ -52,8 +55,10 @@ class ModelConfig:
 	# Contextual memory (Fast Weights / Gated DeltaNet, stage 3)
 	context_chunk_size: int = 64
 	context_heads: int = 0  # 0 = use n_heads_core
+	context_all_loops: bool = True  # False: run ContextMemory at loop 0 only (faster, avoids 6x solve)
 	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
 	# MoR halting router (stage 4): per-concept dynamic loop depth
+	router_mode: str = "independent"  # "independent" | "monotonic" (loop 0 always runs, survival s^r=s^{r-1}*p^r)
 	router_ponder_weight: float = 1e-3
 	router_balance_weight: float = 1e-2
 	router_target_depth: float = 0.0  # 0 = auto 0.75 * n_loops
