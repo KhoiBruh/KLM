@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, ConceptRoPECrossAttn, GatedResidual, KVCache, MultiSlotLocalCross, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
+from .common import Block, ConceptRoPECrossAttn, FastWeightCrossRead, GatedResidual, KVCache, MultiSlotLocalCross, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteDecoder(nn.Module):
@@ -16,10 +16,12 @@ class ByteDecoder(nn.Module):
 		self.shift = cfg.decoder_shift
 		self.rope_cross_layer = cfg.dec_rope_cross_layer
 		self.multi_slot_layer = cfg.dec_multi_slot_layer
+		self.fast_mem_layer = cfg.dec_fast_mem_layer
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
 		self.rope_cross = None
 		self.multi_slot = None
+		self.fast_mem = None
 		if self.mode == "direct":
 			self.layers = nn.ModuleList(
 				Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
@@ -39,6 +41,13 @@ class ByteDecoder(nn.Module):
 				self.multi_slot = MultiSlotLocalCross(
 					d, cfg.n_heads_lang, cfg.d_core,
 					n_slots=cfg.dec_multi_slot_k, qk_norm=cfg.use_qk_norm
+				)
+			if self.fast_mem_layer >= 0:
+				assert self.fast_mem_layer < cfg.dec_layers
+				self.fast_mem = FastWeightCrossRead(
+					d, cfg.dec_fast_mem_heads, cfg.d_core,
+					chunk_size=cfg.dec_fast_mem_chunk, gate_init=cfg.memory_gate_init,
+					multiscale=cfg.dec_fast_mem_multiscale
 				)
 		elif self.mode == "cross":
 			self.layers = nn.ModuleList(
@@ -111,6 +120,11 @@ class ByteDecoder(nn.Module):
 						h = checkpoint(self.multi_slot, h, ctx, avail, use_reentrant=False)
 					else:
 						h = self.multi_slot(h, ctx, avail)
+				if self.fast_mem is not None and i == self.fast_mem_layer:
+					if self.grad_ckpt and self.training:
+						h = checkpoint(self.fast_mem, h, ctx, avail, use_reentrant=False)
+					else:
+						h = self.fast_mem(h, ctx, avail)
 			return self.lm_head(self.norm(h))
 
 		C = ctx.shape[1]
@@ -143,7 +157,8 @@ class ByteDecoder(nn.Module):
 		self, h_bytes: torch.Tensor, self_kv: list[KVCache], cross_kv: list[KVCache] | None,
 		pos_offset: int, ctx_mask: torch.Tensor | None = None, c_lang: torch.Tensor | None = None,
 		rope_cross_kv: KVCache | None = None, avail: int | torch.Tensor | None = None,
-		slot_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+		slot_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+		fast_mem_info: tuple | None = None
 	) -> torch.Tensor:
 		"""Incremental byte decoder: h_bytes [B, L, d_lang] -> logits [B, L, 256]."""
 		_, L, _ = h_bytes.shape
@@ -161,6 +176,11 @@ class ByteDecoder(nn.Module):
 					h = self.rope_cross.forward_cached(h, rope_cross_kv, avail, mask=ctx_mask)
 				if self.multi_slot is not None and i == self.multi_slot_layer:
 					h = self.multi_slot.attend_slots(h, slot_kv[0], slot_kv[1])
+				if self.fast_mem is not None and i == self.fast_mem_layer:
+					if fast_mem_info[0] == "state":
+						h = self.fast_mem.read_state(h, fast_mem_info[1])
+					else:
+						h = self.fast_mem.forward_cached_chunk(h, fast_mem_info[1], fast_mem_info[2], fast_mem_info[3])
 			return self.lm_head(self.norm(h))
 
 		h = h_bytes

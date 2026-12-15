@@ -403,14 +403,297 @@ class MultiSlotLocalCross(nn.Module):
 
 	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor) -> torch.Tensor:
 		k_c, v_c = self.project_slots(ctx)  # [B, C_ctx, K, H, Dh]
-		if avail.ndim == 1:
-			k_t, v_t = k_c[:, avail], v_c[:, avail]
+		B, T, D = h.shape
+		q = self.q(self.norm_q(h)).view(B, T, self.n_heads, self.head_dim)
+		if self.q_norm is not None:
+			q = self.q_norm(q)
+		scale = self.head_dim ** -0.5
+
+		# Chunk gather+attend along T so we never materialize full [B, T, K, H, Dh] tensors (saves ~118 MB prefill VRAM).
+		chunk_t = 256
+		if T <= chunk_t:
+			if avail.ndim == 1:
+				k_t, v_t = k_c[:, avail], v_c[:, avail]
+			else:
+				idx = avail[:, :, None, None, None].expand(B, T, self.n_slots, self.n_heads, self.head_dim)
+				k_t = torch.gather(k_c, 1, idx)
+				v_t = torch.gather(v_c, 1, idx)
+			scores = torch.einsum("blhd,blkhd->blkh", q, k_t).float() * scale
+			w = torch.softmax(scores, dim=2).to(h.dtype)
+			y = torch.einsum("blkh,blkhd->blhd", w, v_t).reshape(B, T, D)
 		else:
-			B, T = avail.shape
-			idx = avail[:, :, None, None, None].expand(B, T, self.n_slots, self.n_heads, self.head_dim)
-			k_t = torch.gather(k_c, 1, idx)
-			v_t = torch.gather(v_c, 1, idx)
-		return self.attend_slots(h, k_t, v_t)
+			ys = []
+			for s in range(0, T, chunk_t):
+				e = min(s + chunk_t, T)
+				q_s = q[:, s:e]
+				if avail.ndim == 1:
+					a_s = avail[s:e]
+					k_s, v_s = k_c[:, a_s], v_c[:, a_s]
+				else:
+					a_s = avail[:, s:e]
+					idx = a_s[:, :, None, None, None].expand(B, e - s, self.n_slots, self.n_heads, self.head_dim)
+					k_s = torch.gather(k_c, 1, idx)
+					v_s = torch.gather(v_c, 1, idx)
+				scores = torch.einsum("blhd,blkhd->blkh", q_s, k_s).float() * scale
+				w = torch.softmax(scores, dim=2).to(h.dtype)
+				ys.append(torch.einsum("blkh,blkhd->blhd", w, v_s).reshape(B, e - s, D))
+			y = torch.cat(ys, dim=1)
+		return h + self.gate * self.o(y)
+
+
+class FastWeightCrossRead(nn.Module):
+	"""O(T), O(1)-VRAM Gated DeltaNet long-term memory cross-read for ByteDecoder (ZERO cross-KV-cache).
+
+	Concepts write sequentially into a fixed-size per-head fast-weight matrix S [B, H, Dh, Dh]
+	(e.g. H=4, Dh=128 -> 256 KB FP32) via exact per-concept Gated DeltaNet:
+	    S_c = alpha_c * (I - beta_c k_c^T k_c) S_{c-1} + beta_c k_c^T v_c
+	Each byte t queries S_{avail[t]} causally (zero blind spot: exact intra-chunk + inter-chunk WY/UT).
+	"""
+
+	def __init__(
+		self, dim: int, n_heads: int, ctx_dim: int,
+		chunk_size: int = 64, gate_init: float = 0.1, multiscale: bool = False
+	):
+		super().__init__()
+		assert dim % n_heads == 0
+		self.dim = dim
+		self.h = n_heads
+		self.dh = dim // n_heads
+		self.chunk_size = chunk_size
+		self.multiscale = multiscale
+
+		# 2D projections -> Muon; decay/strength/gate -> AdamW (see lumen/optim.py).
+		self.norm_q = RMSNorm(dim)
+		self.norm_c = RMSNorm(ctx_dim)
+		self.w_q = nn.Linear(dim, dim, bias=False)
+		self.w_k = nn.Linear(ctx_dim, dim, bias=False)
+		self.w_v = nn.Linear(ctx_dim, dim, bias=False)
+		self.w_o = nn.Linear(dim, dim, bias=False)
+		self.decay_proj = nn.Linear(ctx_dim, n_heads, bias=True)
+		self.strength_proj = nn.Linear(ctx_dim, n_heads, bias=True)
+		if multiscale:
+			# Half unconstrained (short/mid-range), half log-spaced long-range floors (0.985..0.996/concept).
+			n_short = n_heads // 2
+			n_long = n_heads - n_short
+			if n_long == 1:
+				long_floors = [0.992]
+			else:
+				# Log-spaced (1 - alpha_min) from 0.015 down to 0.004 -> half-lives ~180B to ~700B+ at floor.
+				r0, r1 = 0.015, 0.004
+				long_floors = [1.0 - r0 * ((r1 / r0) ** (i / (n_long - 1))) for i in range(n_long)]
+			floors = [0.0] * n_short + long_floors
+			self.register_buffer("alpha_min", torch.tensor(floors, dtype=torch.float32), persistent=False)
+			with torch.no_grad():
+				for i, a_min in enumerate(floors):
+					self.decay_proj.bias[i] = 0.0 if a_min > 0.0 else 2.0
+		else:
+			self.register_buffer("alpha_min", None, persistent=False)
+			# Softcap 8.0 lets per-concept alpha reach 0.99966 (half-life ~2000 concepts / ~8k bytes).
+			nn.init.constant_(self.decay_proj.bias, 4.0)
+		nn.init.constant_(self.strength_proj.bias, -1.0)
+		self.gated = GatedResidual(dim, init=gate_init)
+		self._last_stats: dict[str, float] = {}
+
+	def _compute_log_alpha(self, alpha_logits: torch.Tensor) -> torch.Tensor:
+		"""alpha_logits [B, C, H] (FP32, softcapped in [-8, 8]) -> log(alpha_t) [B, C, H] (FP32)."""
+		if not self.multiscale:
+			return F.logsigmoid(alpha_logits)
+		a_min = self.alpha_min.view(1, 1, self.h)
+		one_minus = 1.0 - a_min
+		log_floored = torch.log1p(-one_minus * torch.sigmoid(-alpha_logits))
+		return torch.where(a_min == 0.0, F.logsigmoid(alpha_logits), log_floored)
+
+	def init_state(self, batch_size: int, device) -> torch.Tensor:
+		return torch.zeros(batch_size, self.h, self.dh, self.dh, device=device, dtype=torch.float32)
+
+	def _prepare_chunks(
+		self, concepts: torch.Tensor, init_state: torch.Tensor | None = None
+	) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+		"""Project concepts [B, C, ctx_dim] and compute exact chunk-parallel WY/UT factors + boundary states."""
+		B, C, _ = concepts.shape
+		state = self.init_state(B, concepts.device) if init_state is None else init_state.float()
+
+		Lc = self.chunk_size if C >= self.chunk_size else C
+		pad = (-C) % Lc
+		C_pad = C + pad
+		M = C_pad // Lc
+
+		cn = self.norm_c(concepts)
+		k_raw = F.normalize(self.w_k(cn).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
+		v_raw = F.rms_norm(self.w_v(cn).view(B, C, self.h, self.dh).float(), (self.dh,), eps=1e-6)
+		alpha_logits = 8.0 * torch.tanh(self.decay_proj(cn).float() / 8.0)  # [B, C, H]
+		beta_logits = 4.0 * torch.tanh(self.strength_proj(cn).float() / 4.0)  # [B, C, H]
+		log_alpha_raw = self._compute_log_alpha(alpha_logits)
+		beta_raw = torch.sigmoid(beta_logits)
+
+		if pad:
+			k_raw = F.pad(k_raw, (0, 0, 0, 0, 0, pad))
+			v_raw = F.pad(v_raw, (0, 0, 0, 0, 0, pad))
+			# Padded steps: log_alpha=0 (alpha=1), beta=0 -> exact identity state update.
+			log_alpha_raw = F.pad(log_alpha_raw, (0, 0, 0, pad))
+			beta_raw = F.pad(beta_raw, (0, 0, 0, pad))
+
+		k = k_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)  # [B, M, H, Lc, dh]
+		v = v_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)
+		log_alpha = log_alpha_raw.view(B, M, Lc, self.h).permute(0, 1, 3, 2)  # [B, M, H, Lc]
+		beta = beta_raw.view(B, M, Lc, self.h).permute(0, 1, 3, 2)
+
+		g = log_alpha.cumsum(dim=-1)  # [B, M, H, Lc] <= 0
+		idx = torch.arange(Lc, device=concepts.device)
+		strict_lower = (idx[:, None] > idx[None, :]).to(torch.float32)
+		eye = torch.eye(Lc, device=concepts.device, dtype=torch.float32)
+
+		decay_wy = torch.exp((g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)) * strict_lower
+		kk = torch.matmul(k, k.transpose(-1, -2))
+		M_tri = eye + (beta.unsqueeze(-1) * decay_wy) * kk
+		rhs = torch.cat((beta.unsqueeze(-1) * v, (beta * torch.exp(g)).unsqueeze(-1) * k), dim=-1)
+		wy = torch.linalg.solve_triangular(M_tri, rhs, upper=False, unitriangular=True)
+		u_wy, w_wy = wy.chunk(2, dim=-1)
+
+		g_last = g[..., -1:]
+		exp_g_last = torch.exp(g_last).unsqueeze(-1)  # [B, M, H, 1, 1]
+		k_end = k * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)
+
+		s_prevs = []
+		u_effs = []
+		for j in range(M):
+			s_prevs.append(state)
+			u_eff = u_wy[:, j] - torch.matmul(w_wy[:, j], state)
+			u_effs.append(u_eff)
+			state = state * exp_g_last[:, j] + torch.matmul(k_end[:, j].transpose(-1, -2), u_eff)
+
+		if not torch.compiler.is_compiling():
+			with torch.no_grad():
+				alpha_vals = torch.exp(log_alpha_raw[:, :C])
+				stats = dict(
+					state_norm=float(state.norm(dim=(-2, -1)).mean()),
+					alpha_mean=float(alpha_vals.mean()),
+					beta_mean=float(beta_raw[:, :C].mean()),
+					gate_rms=float(self.gated.gate.float().pow(2).mean().sqrt()),
+				)
+				if self.multiscale:
+					n_short = self.h // 2
+					if n_short > 0:
+						stats["alpha_short"] = float(alpha_vals[:, :, :n_short].mean())
+					stats["alpha_long"] = float(alpha_vals[:, :, n_short:].mean())
+				self._last_stats = stats
+
+		return torch.stack(s_prevs, dim=1), k, torch.stack(u_effs, dim=1), g, state, Lc
+
+	@torch.compiler.disable
+	def _read_from_chunks(
+		self, q: torch.Tensor, s_prev: torch.Tensor, k_chunks: torch.Tensor,
+		u_eff: torch.Tensor, g: torch.Tensor, avail: torch.Tensor, Lc: int,
+		compute_dtype: torch.dtype
+	) -> torch.Tensor:
+		"""Evaluate inclusive read y_t = q_t @ S_{avail[t]} over all T bytes using Tensor Core matmuls + 1 sync."""
+		B, H, T, Dh = q.shape
+		M = s_prev.shape[1]
+		chunk_id = avail // Lc
+		local_i = avail % Lc
+		m_idx = torch.arange(Lc, device=q.device)
+
+		# Compute all M chunk byte bounds in ONE batched GPU reduction + single .tolist() sync.
+		t_idx = torch.arange(T, device=q.device)
+		j_idx = torch.arange(M, device=q.device)
+		if avail.ndim == 1:
+			has_j = (chunk_id[:, None] == j_idx[None, :])  # [T, M]
+		else:
+			has_j = (chunk_id[:, :, None] == j_idx[None, None, :]).any(dim=0)  # [T, M]
+		any_j = has_j.any(dim=0)
+		t0s = torch.where(has_j, t_idx[:, None], T).amin(dim=0)
+		t1s = torch.where(has_j, t_idx[:, None], -1).amax(dim=0) + 1
+		bounds = torch.stack([any_j.long(), t0s, t1s], dim=-1).tolist()
+
+		q_c = q.to(compute_dtype)
+		sp_c = s_prev.to(compute_dtype)
+		kc_c = k_chunks.to(compute_dtype)
+		ue_c = u_eff.to(compute_dtype)
+		y_out = torch.zeros_like(q_c)
+
+		for j, (ok, t0, t1) in enumerate(bounds):
+			if not ok:
+				continue
+			L_sub = t1 - t0
+			q_sub = q_c[:, :, t0:t1, :]
+			g_j = g[:, j]  # [B, H, Lc]
+
+			if avail.ndim == 1:
+				loc = local_i[t0:t1]  # [L_sub]
+				g_loc = g_j[:, :, loc]  # [B, H, L_sub]
+				mask_inc = (m_idx[None, :] <= loc[:, None])[None, None, :, :]
+				m_sub = (chunk_id[t0:t1] == j)[None, None, :, None]
+			else:
+				loc = local_i[:, t0:t1]  # [B, L_sub]
+				g_loc = torch.gather(g_j, 2, loc[:, None, :].expand(B, H, L_sub))
+				mask_inc = (m_idx[None, None, :] <= loc[:, :, None]).unsqueeze(1)
+				m_sub = (chunk_id[:, t0:t1] == j)[:, None, :, None]
+
+			y_inter = torch.exp(g_loc).unsqueeze(-1).to(compute_dtype) * torch.matmul(q_sub, sp_c[:, j])
+			decay_inc = (torch.exp((g_loc.unsqueeze(-1) - g_j.unsqueeze(-2)).clamp(max=0.0)) * mask_inc).to(compute_dtype)
+			scores = torch.matmul(q_sub, kc_c[:, j].transpose(-1, -2)) * decay_inc
+			y_intra = torch.matmul(scores, ue_c[:, j])
+			y_out[:, :, t0:t1].add_(torch.where(m_sub, y_inter + y_intra, 0.0))
+
+		return y_out
+
+	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor) -> torch.Tensor:
+		B, T, D = h.shape
+		q = F.normalize(self.w_q(self.norm_q(h)).view(B, T, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+		s_prev, k_chunks, u_eff, g, _, Lc = self._prepare_chunks(ctx)
+		y = self._read_from_chunks(q, s_prev, k_chunks, u_eff, g, avail, Lc, h.dtype)
+		out = self.w_o(y.transpose(1, 2).reshape(B, T, D))
+		return self.gated(h, out)
+
+	def write_steps(self, concepts: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+		"""Advance state [B, H, Dh, Dh] by writing concepts [B, K, ctx_dim]."""
+		B, K, _ = concepts.shape
+		state = state.float()
+		if K == 1:
+			cn = self.norm_c(concepts)
+			k = F.normalize(self.w_k(cn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+			v = F.rms_norm(self.w_v(cn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
+			alpha_logits = 8.0 * torch.tanh(self.decay_proj(cn).float() / 8.0)
+			beta_logits = 4.0 * torch.tanh(self.strength_proj(cn).float() / 4.0)
+			alpha = torch.exp(self._compute_log_alpha(alpha_logits)).transpose(1, 2).unsqueeze(-1)
+			beta = torch.sigmoid(beta_logits).transpose(1, 2).unsqueeze(-1)
+			s0 = state * alpha
+			u = beta * (v - torch.matmul(k, s0))
+			return s0 + torch.matmul(k.transpose(-1, -2), u)
+		_, _, _, _, final_state, _ = self._prepare_chunks(concepts, state)
+		return final_state
+
+	def read_state(self, h: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+		"""O(1)-VRAM single/uniform-state read for cached decode: h [B, L, D] -> h + gated residual."""
+		B, L, D = h.shape
+		q = F.normalize(self.w_q(self.norm_q(h)).view(B, L, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+		y = torch.matmul(q, state.float()).transpose(1, 2).reshape(B, L, D).to(h.dtype)
+		return self.gated(h, self.w_o(y))
+
+	def forward_cached_chunk(
+		self, h: torch.Tensor, prev_state: torch.Tensor, new_concepts: torch.Tensor, rel_avail: torch.Tensor
+	) -> torch.Tensor:
+		"""Exact chunked prefill read when K>=1 concepts completed inside this byte chunk.
+
+		rel_avail[t] == 0 -> reads prev_state; rel_avail[t] == k >= 1 -> reads state after new_concepts[:, :k].
+		"""
+		B, L, D = h.shape
+		q = F.normalize(self.w_q(self.norm_q(h)).view(B, L, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+		s_prev, k_chunks, u_eff, g, _, Lc = self._prepare_chunks(new_concepts, prev_state)
+		a_pos = (rel_avail - 1).clamp(min=0)
+		y_pos = self._read_from_chunks(q, s_prev, k_chunks, u_eff, g, a_pos, Lc, h.dtype)
+		is_prev = (rel_avail == 0)
+		if is_prev.any():
+			y_prev = torch.matmul(q.to(h.dtype), prev_state.to(h.dtype))
+			mask_prev = is_prev[None, None, :, None] if is_prev.ndim == 1 else is_prev[:, None, :, None]
+			y = torch.where(mask_prev, y_prev, y_pos)
+		else:
+			y = y_pos
+		out = self.w_o(y.transpose(1, 2).reshape(B, L, D))
+		return self.gated(h, out)
+
+	def health_stats(self) -> dict[str, float]:
+		return dict(self._last_stats)
 
 
 _mask_cache = {}

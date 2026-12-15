@@ -198,12 +198,17 @@ class LoopedCore(nn.Module):
 
 	def _context_memory_cached(self, z: torch.Tensor, r: int, cache: CoreCache) -> torch.Tensor:
 		cm = self.context_memory
-		Lc = cm.chunk_size
 		B, K, D = z.shape
 		state = cache.ctx_states[r]
 		if state is None or state.shape[0] != B or state.device != z.device:
 			state = cm.init_state(B, z.device)
 			cache.ctx_states[r] = state
+		if cm.intra_chunk:
+			out, new_state = cm.forward_with_state(z, state)
+			cache.ctx_states[r] = new_state
+			return out
+
+		Lc = cm.chunk_size
 		buf = cache.ctx_bufs[r]
 		if buf is None or buf.shape[0] != B or buf.dtype != z.dtype or buf.device != z.device:
 			buf = torch.empty((B, Lc, D), device=z.device, dtype=z.dtype)

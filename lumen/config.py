@@ -32,6 +32,10 @@ class ModelConfig:
 	dec_rope_cross_layer: int = -1  # >=0: add 1 Concept-RoPE cross-attn layer after this decoder layer (direct mode)
 	dec_multi_slot_layer: int = -1  # >=0: add O(T) Multi-Slot Local Cross-Attn (K slots, 0 cross-KV) after this layer
 	dec_multi_slot_k: int = 4  # number of unpacked local slots per concept in MultiSlotLocalCross
+	dec_fast_mem_layer: int = -1  # >=0: add O(T), O(1)-state Gated DeltaNet FastWeightCrossRead after this layer
+	dec_fast_mem_heads: int = 4  # heads for FastWeightCrossRead (d_lang=512, H=4 -> dh=128, 256KB state)
+	dec_fast_mem_chunk: int = 64  # concept chunk size for WY/UT parallelization (exact, invariant to chunk size)
+	dec_fast_mem_multiscale: bool = False  # True: pin half of heads to long-range decay floors (0.985..0.996/concept)
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
@@ -59,6 +63,7 @@ class ModelConfig:
 	context_chunk_size: int = 64
 	context_heads: int = 0  # 0 = use n_heads_core
 	context_all_loops: bool = True  # False: run ContextMemory at loop 0 only (faster, avoids 6x solve)
+	context_intra_chunk: bool = False  # True: exact per-concept Gated DeltaNet with intra-chunk causality (zero blind spot)
 	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
 	# MoR halting router (stage 4): per-concept dynamic loop depth
 	router_mode: str = "independent"  # "independent" | "monotonic" (loop 0 always runs, survival s^r=s^{r-1}*p^r)

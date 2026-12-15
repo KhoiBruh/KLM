@@ -374,12 +374,15 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 	n_trials = 9 if quick else 24
 
 	with unlock_concepts_for_eval(model):
-		for length in (512, 1024, 2048):
+		for length in (512, 1024, 2048, 4096):
+			if length > model.cfg.max_seq_len:
+				continue
 			trials = _make_passkey_trials(length, n_trials)
 			needle_pairs = [(p_n, code) for p_n, _, code in trials]
 			ctrl_pairs = [(p_c, code) for _, p_c, code in trials]
-			sc_n = _score_batch_continuations(model, needle_pairs, device, amp_ctx, batch_size=8)
-			sc_c = _score_batch_continuations(model, ctrl_pairs, device, amp_ctx, batch_size=8)
+			bs = 4 if length >= 4096 else 8
+			sc_n = _score_batch_continuations(model, needle_pairs, device, amp_ctx, batch_size=bs)
+			sc_c = _score_batch_continuations(model, ctrl_pairs, device, amp_ctx, batch_size=bs)
 
 			n_bpb = bpb(sum(s[0] for s in sc_n) / sum(s[1] for s in sc_n))
 			c_bpb = bpb(sum(s[0] for s in sc_c) / sum(s[1] for s in sc_c))
@@ -661,15 +664,14 @@ def _render_markdown(all_res: list[dict]) -> str:
 
 	# 4. Passkey Memory Probe & MoR Router
 	lines.append("\n## 4. Synthetic Memory Probe (Passkey / Needle-in-a-Haystack)\n")
-	lines.append("| Model | Len 512 BPB (Gain ↑) | Len 1024 BPB (Gain ↑) | Len 2048 BPB (Gain ↑) | 1st-Digit Acc (2k) | Exact 4-Digit (2k) |")
-	lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
+	lines.append("| Model | Len 512 BPB (Gain ↑) | Len 1024 BPB (Gain ↑) | Len 2048 BPB (Gain ↑) | Len 4096 BPB (Gain ↑) | 1st-Digit Acc (2k) | Exact 4-Digit (2k) |")
+	lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
 	for r in all_res:
 		pk = r["probes"]["passkey"]
-		c512 = f"{pk['512']['needle_bpb']:.3f} ({pk['512']['memory_gain_bpb']:+.3f})"
-		c1k = f"{pk['1024']['needle_bpb']:.3f} ({pk['1024']['memory_gain_bpb']:+.3f})"
-		c2k = f"{pk['2048']['needle_bpb']:.3f} ({pk['2048']['memory_gain_bpb']:+.3f})"
+		def _pk(k):
+			return f"{pk[k]['needle_bpb']:.3f} ({pk[k]['memory_gain_bpb']:+.3f})" if k in pk else "—"
 		lines.append(
-			f"| **{r['name']}** | {c512} | {c1k} | {c2k} "
+			f"| **{r['name']}** | {_pk('512')} | {_pk('1024')} | {_pk('2048')} | {_pk('4096')} "
 			f"| {pk['2048']['first_digit_acc'] * 100:.1f}% | {pk['2048']['exact_4digit_acc'] * 100:.1f}% |"
 		)
 

@@ -88,6 +88,7 @@ class ContextMemory(nn.Module):
 		self.h = h
 		self.dh = d // h
 		self.chunk_size = cfg.context_chunk_size
+		self.intra_chunk = cfg.context_intra_chunk
 		assert self.chunk_size > 0
 
 		# 2D projections -> Muon; decay/strength/gate -> AdamW (see lumen/optim.py).
@@ -98,7 +99,8 @@ class ContextMemory(nn.Module):
 		self.w_o = nn.Linear(d, d, bias=False)
 		self.decay_proj = nn.Linear(d, h, bias=True)
 		self.strength_proj = nn.Linear(d, h, bias=True)
-		nn.init.constant_(self.decay_proj.bias, 2.0)  # sigmoid(2) ~ 0.88 retention
+		# Per-concept decay needs higher initial retention (~0.982/concept) than chunk-level (~0.88/64 concepts).
+		nn.init.constant_(self.decay_proj.bias, 4.0 if self.intra_chunk else 2.0)
 		nn.init.constant_(self.strength_proj.bias, -1.0)  # sigmoid(-1) ~ 0.27 write strength
 		self.gated = GatedResidual(d, init=cfg.memory_gate_init)
 
@@ -153,13 +155,117 @@ class ContextMemory(nn.Module):
 
 		return s_new
 
+	def forward_with_state(self, z: torch.Tensor, init_state: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+		"""Exact per-concept Gated DeltaNet with intra-chunk + inter-chunk causality (zero blind spot).
+
+		Recurrence: S_t = alpha_t * (I - beta_t k_t^T k_t) S_{t-1} + beta_t k_t^T v_t
+		Exclusive read: y_t = q_t @ S_{t-1} (concept t reads concepts 0..t-1).
+		Returns (z_out, final_state).
+		"""
+		B, C, D = z.shape
+		state = self.init_state(B, z.device) if init_state is None else init_state.float()
+
+		if C == 1:
+			q = self.w_q(z).view(B, 1, self.h, self.dh).transpose(1, 2).float()
+			q = F.normalize(q, p=2, dim=-1, eps=1e-6)
+			y = torch.matmul(q, state)  # [B, H, 1, dh]
+			out = self.gated(z, self.w_o(y.transpose(1, 2).reshape(B, 1, D).to(z.dtype)))
+
+			hn = self.write_norm(z)
+			k = F.normalize(self.w_k(hn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+			v = F.rms_norm(self.w_v(hn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
+			alpha_logits = 8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0)
+			beta_logits = 4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)
+			alpha = torch.exp(F.logsigmoid(alpha_logits)).transpose(1, 2).unsqueeze(-1)  # [B, H, 1, 1]
+			beta = torch.sigmoid(beta_logits).transpose(1, 2).unsqueeze(-1)  # [B, H, 1, 1]
+			s0 = state * alpha
+			u = beta * (v - torch.matmul(k, s0))
+			s_new = s0 + torch.matmul(k.transpose(-1, -2), u)
+			return out, s_new
+
+		Lc = self.chunk_size if C >= self.chunk_size else C
+		pad = (-C) % Lc
+		C_pad = C + pad
+		M = C_pad // Lc
+
+		q_raw = F.normalize(self.w_q(z).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
+		hn = self.write_norm(z)
+		k_raw = F.normalize(self.w_k(hn).view(B, C, self.h, self.dh).float(), p=2, dim=-1, eps=1e-6)
+		v_raw = F.rms_norm(self.w_v(hn).view(B, C, self.h, self.dh).float(), (self.dh,), eps=1e-6)
+
+		# Softcap 8.0 lets per-concept alpha reach sigmoid(8)=0.99966 (half-life ~2000 concepts / ~8k bytes).
+		alpha_logits = 8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0)  # [B, C, H]
+		beta_logits = 4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)  # [B, C, H]
+		log_alpha_raw = F.logsigmoid(alpha_logits)
+		beta_raw = torch.sigmoid(beta_logits)
+
+		if pad:
+			q_raw = F.pad(q_raw, (0, 0, 0, 0, 0, pad))
+			k_raw = F.pad(k_raw, (0, 0, 0, 0, 0, pad))
+			v_raw = F.pad(v_raw, (0, 0, 0, 0, 0, pad))
+			# Padded steps have log_alpha=0 (alpha=1), beta=0 -> exact identity state update!
+			log_alpha_raw = F.pad(log_alpha_raw, (0, 0, 0, pad))
+			beta_raw = F.pad(beta_raw, (0, 0, 0, pad))
+
+		q = q_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)  # [B, M, H, Lc, dh]
+		k = k_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)
+		v = v_raw.view(B, M, Lc, self.h, self.dh).permute(0, 1, 3, 2, 4)
+		log_alpha = log_alpha_raw.view(B, M, Lc, self.h).permute(0, 1, 3, 2)  # [B, M, H, Lc]
+		beta = beta_raw.view(B, M, Lc, self.h).permute(0, 1, 3, 2)
+
+		g = log_alpha.cumsum(dim=-1)  # [B, M, H, Lc] <= 0
+		g_prev = torch.cat([torch.zeros_like(g[..., :1]), g[..., :-1]], dim=-1)
+
+		idx = torch.arange(Lc, device=z.device)
+		strict_lower = (idx[:, None] > idx[None, :]).to(torch.float32)  # m < i
+		eye = torch.eye(Lc, device=z.device, dtype=torch.float32)
+
+		# Exact WY/UT system for per-concept decay: M_tri [U_wy, W_wy] = [beta*V, beta*exp(g)*K]
+		decay_wy = torch.exp((g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)) * strict_lower
+		kk = torch.matmul(k, k.transpose(-1, -2))
+		M_tri = eye + (beta.unsqueeze(-1) * decay_wy) * kk
+		rhs = torch.cat((beta.unsqueeze(-1) * v, (beta * torch.exp(g)).unsqueeze(-1) * k), dim=-1)
+		wy = torch.linalg.solve_triangular(M_tri, rhs, upper=False, unitriangular=True)
+		u_wy, w_wy = wy.chunk(2, dim=-1)
+
+		# Precompute intra-chunk exclusive read kernel (m < i) and chunk-end write factors.
+		decay_read = torch.exp((g_prev.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)) * strict_lower
+		qk_decay = torch.matmul(q, k.transpose(-1, -2)) * decay_read  # [B, M, H, Lc, Lc]
+		g_last = g[..., -1:]
+		exp_g_prev = torch.exp(g_prev).unsqueeze(-1)  # [B, M, H, Lc, 1]
+		exp_g_last = torch.exp(g_last).unsqueeze(-1)  # [B, M, H, 1, 1]
+		k_end = k * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)  # [B, M, H, Lc, dh]
+
+		outs = []
+		for j in range(M):
+			u_eff = u_wy[:, j] - torch.matmul(w_wy[:, j], state)
+			y_inter = exp_g_prev[:, j] * torch.matmul(q[:, j], state)
+			y_intra = torch.matmul(qk_decay[:, j], u_eff)
+			outs.append(y_inter + y_intra)
+			state = state * exp_g_last[:, j] + torch.matmul(k_end[:, j].transpose(-1, -2), u_eff)
+
+		if not torch.compiler.is_compiling():
+			with torch.no_grad():
+				self._last_stats = dict(
+					state_norm=float(state.norm(dim=(-2, -1)).mean()),
+					alpha_mean=float(torch.exp(log_alpha_raw[:, :C]).mean()),
+					beta_mean=float(beta_raw[:, :C].mean()),
+					gate_rms=float(self.gated.gate.float().pow(2).mean().sqrt()),
+				)
+
+		y = torch.stack(outs, dim=1).permute(0, 1, 3, 2, 4).reshape(B, C_pad, D)[:, :C].to(z.dtype)
+		return self.gated(z, self.w_o(y)), state
+
 	def forward(self, z: torch.Tensor) -> torch.Tensor:
 		"""Batched chunk-parallel Gated DeltaNet over full concept sequence [B, C, D].
 
-		Precomputes WY/UT factors (U_wy, W_wy) for all M-1 write chunks in a single
-		batched triangular solve, then runs a tiny M-step state recurrence.
-		Chunk j reads only state^(j-1) (strictly causal: previous chunks only).
+		When intra_chunk=True: exact per-concept Gated DeltaNet (zero blind spot).
+		When intra_chunk=False (legacy): chunk j reads only state^(j-1).
 		"""
+		if self.intra_chunk:
+			out, _ = self.forward_with_state(z)
+			return out
+
 		B, C, D = z.shape
 		Lc = self.chunk_size
 		pad = (-C) % Lc

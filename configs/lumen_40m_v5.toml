@@ -1,0 +1,72 @@
+# LUMEN v5 40M (~41.3M params) — v4 + Dual Pure-O(1) Long-Term Memory (ZERO Cross-KV-Cache!)
+# - Multi-head intra-patch attention pooling + intra-patch pos embeddings (pooler="multihead")
+# - Layer 1: O(T) Multi-Slot Local Concept Unpacker (dec_multi_slot_layer=1, K=4 slots, chunked VRAM)
+# - Layer 2: O(T), O(1)-VRAM FastWeightCrossRead (dec_fast_mem_layer=2, H=4, Dh=128 -> 256KB FP32 state)
+#   Exact per-concept Gated DeltaNet (alpha_t softcap 8.0 -> half-life ~8k bytes, zero blind spot)
+# - Core ContextMemory upgraded to exact per-concept intra-chunk Gated DeltaNet (context_heads=5, Dh=128)
+# - Exact causal boundary shift (decoder_shift="exact") + Asymmetric I/O (2+4 @ 512) + Residual Core (640, 3L, R=6)
+# - Directly comparable to baseline_40m.toml and lumen_40m_v1..v4 at 1600 steps (104.9M B).
+[model]
+model_type = "lumen"
+d_lang = 512
+n_heads_lang = 8
+enc_layers = 2
+dec_layers = 4
+local_window = 512
+patcher = "entropy"
+patch_size = 4
+entropy_threshold = 2.5
+entropy_delta = 0.0
+max_patch_size = 16
+entropy_max_concepts = 704
+entropy_model_config = "configs/baseline_nano_matched.toml"
+entropy_model_ckpt = "runs/baseline_nano_matched/model.safetensors"
+pooler = "multihead"
+decoder_mode = "direct"
+decoder_shift = "exact"
+dec_rope_cross_layer = -1
+dec_multi_slot_layer = 1
+dec_multi_slot_k = 4
+dec_fast_mem_layer = 2
+dec_fast_mem_heads = 4
+dec_fast_mem_chunk = 64
+use_qk_norm = true
+use_flex_attention = true
+d_core = 640
+n_heads_core = 10
+core_layers = 3
+n_loops = 6
+beta_init = 0.1
+core_residual_loop = true
+use_context_memory = true
+context_chunk_size = 64
+context_heads = 5
+context_all_loops = false
+context_intra_chunk = true
+memory_gate_init = 0.1
+use_router = true
+router_mode = "monotonic"
+router_ponder_weight = 1e-3
+router_balance_weight = 1e-2
+router_target_depth = 4.5
+max_seq_len = 4096
+
+[train]
+dataset = "fineweb-edu"
+train_bytes = 1_000_000_000
+val_bytes = 5_000_000
+seq_len = 2048
+batch_size = 8
+grad_accum = 4
+steps = 1600
+warmup = 160
+learn_rate = 2.5e-3
+weight_decay = 0.05
+lr_schedule = "wsd"
+cooldown_ratio = 0.35
+grad_ckpt = true
+compile = true
+eval_every = 200
+eval_batches = 40
+save_every = 800
+out_dir = "runs/lumen_40m_v5"

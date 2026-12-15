@@ -160,6 +160,21 @@ def main():
 					if tb:
 						for k, v in cs.items():
 							tb.add_scalar(f"ctx/{k}", v, step)
+			fm = getattr(getattr(model, "decoder", None), "fast_mem", None)
+			if fm is not None:
+				fs = fm.health_stats()
+				if fs:
+					extra = (
+						f" (short {fs['alpha_short']:.3f} / long {fs['alpha_long']:.4f})"
+						if "alpha_long" in fs else ""
+					)
+					print(
+						f"  [dec_mem] state_norm {fs['state_norm']:.3f} alpha {fs['alpha_mean']:.3f}{extra} "
+						f"beta {fs['beta_mean']:.3f} gate_rms {fs['gate_rms']:.3f}"
+					)
+					if tb:
+						for k, v in fs.items():
+							tb.add_scalar(f"dec_mem/{k}", v, step)
 			if rt is not None:
 				rs = rt.health_stats()
 				if rs:

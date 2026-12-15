@@ -40,6 +40,7 @@ class LumenCache:
 			if model.decoder.rope_cross is not None else None
 		)
 		self.cur_slot_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+		self.fast_mem_state: torch.Tensor | None = None
 		self.concept_lang_cap: int = model.core.rope_max + 1
 		self.concept_lang: torch.Tensor | None = None
 		self.n_concepts: int = 0
@@ -64,6 +65,7 @@ class LumenCache:
 		if self.dec_rope_cross_kv is not None:
 			self.dec_rope_cross_kv.reset()
 		self.cur_slot_kv = None
+		self.fast_mem_state = None
 		if self.ent_cache is not None:
 			self.ent_cache.reset()
 		self.n_concepts = 0
@@ -135,11 +137,26 @@ class LumenModel(nn.Module):
 				sk, sv = self.decoder.multi_slot.project_slots(concepts)
 				cache.cur_slot_kv = (sk[:, -1:], sv[:, -1:])
 				new_slots = (sk, sv)
+			if self.decoder.fast_mem is not None:
+				if cache.fast_mem_state is None:
+					cache.fast_mem_state = self.decoder.fast_mem.init_state(B, concepts.device)
+				cache.fast_mem_state = self.decoder.fast_mem.write_steps(concepts, cache.fast_mem_state)
 			cache.n_concepts = end
 		else:
 			self.decoder.append_concepts(concepts, cache.dec_cross_kv)
 			cache.n_concepts = start + concepts.shape[1]
 		return new_slots
+
+	@staticmethod
+	def _resolve_fast_mem(
+		prev_fast_state: torch.Tensor | None, new_concepts: torch.Tensor | None,
+		prev_idx: int, avail_t: torch.Tensor | None, L: int, cache: LumenCache
+	) -> tuple | None:
+		if cache.fast_mem_state is None:
+			return None
+		if L == 1 or new_concepts is None:
+			return ("state", cache.fast_mem_state)
+		return ("chunk", prev_fast_state, new_concepts, avail_t - prev_idx)
 
 	@staticmethod
 	def _resolve_slot_kv(
@@ -163,7 +180,9 @@ class LumenModel(nn.Module):
 		n_done = cache.completed_patches
 		prev_idx = cache.n_concepts - 1
 		prev_slot_kv = cache.cur_slot_kv
+		prev_fast_state = cache.fast_mem_state
 		new_slots = None
+		new_concepts = None
 
 		if cache.ent_cache is None:
 			P = self.cfg.patch_size
@@ -174,6 +193,7 @@ class LumenModel(nn.Module):
 					h0 = self._close_buffered_patch(cache)
 					c = self.core.forward_cached(h0, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c, cache)
+					new_concepts = c
 					cache.completed_patches = avail_0
 				avail_t = None
 				max_avail = avail_0
@@ -205,6 +225,7 @@ class LumenModel(nn.Module):
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
 					c_new = self.core.forward_cached(h0_new, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c_new, cache)
+					new_concepts = c_new
 					cache.completed_patches = a_end
 
 				avail_t = torch.arange(pos + 1, pos + L + 1, device=x.device) // P
@@ -218,6 +239,7 @@ class LumenModel(nn.Module):
 					h0 = self._close_buffered_patch(cache)
 					c = self.core.forward_cached(h0, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c, cache)
+					new_concepts = c
 					cache.completed_patches = avail_0
 				avail_t = None
 				max_avail = avail_0
@@ -260,6 +282,7 @@ class LumenModel(nn.Module):
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
 					c_new = self.core.forward_cached(h0_new, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c_new, cache)
+					new_concepts = c_new
 					cache.completed_patches = a_end
 
 				avail_t = torch.tensor(avail_list, device=x.device, dtype=torch.long)
@@ -278,10 +301,12 @@ class LumenModel(nn.Module):
 					if (self.decoder.rope_cross is not None and max_avail > 0) else None
 				)
 			slot_kv = self._resolve_slot_kv(prev_slot_kv, new_slots, prev_idx, avail_t, L, cache)
+			fast_mem_info = self._resolve_fast_mem(prev_fast_state, new_concepts, prev_idx, avail_t, L, cache)
 			logits = self.decoder.forward_cached(
 				h_bytes, cache.dec_self_kv, None, pos,
 				ctx_mask=ctx_mask, c_lang=c_lang,
-				rope_cross_kv=cache.dec_rope_cross_kv, avail=avail_arg, slot_kv=slot_kv
+				rope_cross_kv=cache.dec_rope_cross_kv, avail=avail_arg,
+				slot_kv=slot_kv, fast_mem_info=fast_mem_info
 			)
 		else:
 			ctx_mask = None
@@ -311,7 +336,9 @@ class LumenModel(nn.Module):
 		avail_t = None
 		prev_idx = cache.n_concepts - 1
 		prev_slot_kv = cache.cur_slot_kv
+		prev_fast_state = cache.fast_mem_state
 		new_slots = None
+		new_concepts = None
 		if cache.ent_cache is None:
 			P = self.cfg.patch_size
 			if L == 1:
@@ -320,6 +347,7 @@ class LumenModel(nn.Module):
 					h0 = self._close_buffered_patch(cache)
 					c = self.core.forward_cached(h0, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c, cache)
+					new_concepts = c
 					cache.cur_patch_id = pid
 				cache.patch_buf.append(h_bytes)
 			else:
@@ -357,6 +385,7 @@ class LumenModel(nn.Module):
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
 					c_new = self.core.forward_cached(h0_new, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c_new, cache)
+					new_concepts = c_new
 
 				avail_t = torch.arange(pos, pos + L, device=x.device) // P
 				if cache.cur_patch_id > 0:
@@ -370,6 +399,7 @@ class LumenModel(nn.Module):
 					h0 = self._close_buffered_patch(cache)
 					c = self.core.forward_cached(h0, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c, cache)
+					new_concepts = c
 					cache.cur_patch_id = pid
 				cache.patch_buf.append(h_bytes)
 			else:
@@ -416,6 +446,7 @@ class LumenModel(nn.Module):
 					h0_new = completed_h0s[0] if len(completed_h0s) == 1 else torch.cat(completed_h0s, dim=1)
 					c_new = self.core.forward_cached(h0_new, cache.core_cache)
 					new_slots = self._push_concepts_to_decoder(c_new, cache)
+					new_concepts = c_new
 
 				avail_t = torch.tensor(pid_list, device=x.device, dtype=torch.long)
 				if cache.cur_patch_id > 0:
@@ -430,11 +461,13 @@ class LumenModel(nn.Module):
 				c_lang = cache.concept_lang[:, avail_t]
 				avail_arg = avail_t
 			slot_kv = self._resolve_slot_kv(prev_slot_kv, new_slots, prev_idx, avail_t, L, cache)
+			fast_mem_info = self._resolve_fast_mem(prev_fast_state, new_concepts, prev_idx, avail_t, L, cache)
 			logits = self.decoder.forward_cached(
 				h_bytes, cache.dec_self_kv, None, pos,
 				ctx_mask=ctx_mask if self.decoder.rope_cross is not None else None,
 				c_lang=c_lang,
-				rope_cross_kv=cache.dec_rope_cross_kv, avail=avail_arg, slot_kv=slot_kv
+				rope_cross_kv=cache.dec_rope_cross_kv, avail=avail_arg,
+				slot_kv=slot_kv, fast_mem_info=fast_mem_info
 			)
 		else:
 			logits = self.decoder.forward_cached(h_bytes, cache.dec_self_kv, cache.dec_cross_kv, pos, ctx_mask=ctx_mask)
