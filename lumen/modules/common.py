@@ -352,6 +352,67 @@ class ConceptRoPECrossAttn(nn.Module):
 		return h + self.gate * out
 
 
+class MultiSlotLocalCross(nn.Module):
+	"""O(T*K), O(1)-VRAM local concept unpacker: expands each concept into K slots; each byte attends to its K slots.
+
+	Projects concepts ONCE at concept resolution [B, C_ctx, d_core] -> K (k, v) slots (4x fewer matmuls than byte-level),
+	then gathers by avail[t] so each byte inside a patch selectively unpacks its own slot with ZERO cross-KV-cache growth.
+	"""
+
+	def __init__(
+		self, dim: int, n_heads: int, ctx_dim: int, n_slots: int = 4,
+		qk_norm: bool = True, gate_init: float = 0.5
+	):
+		super().__init__()
+		assert dim % n_heads == 0
+		self.n_heads = n_heads
+		self.head_dim = dim // n_heads
+		self.n_slots = n_slots
+		self.norm_q = RMSNorm(dim)
+		self.norm_c = RMSNorm(ctx_dim)
+		self.q = nn.Linear(dim, dim, bias=False)
+		self.kv_proj = nn.Linear(ctx_dim, 2 * n_slots * dim, bias=False)
+		self.o = nn.Linear(dim, dim, bias=False)
+		self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
+		self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
+		self.gate = nn.Parameter(torch.full((dim,), gate_init))
+
+	def project_slots(self, concepts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+		"""concepts [B, C, d_core] -> (k_slots, v_slots) each [B, C, K, H, Dh]."""
+		B, C, _ = concepts.shape
+		D = self.n_heads * self.head_dim
+		kv = self.kv_proj(self.norm_c(concepts)).view(B, C, 2, self.n_slots, self.n_heads, self.head_dim)
+		k, v = kv[:, :, 0], kv[:, :, 1]
+		if self.k_norm is not None:
+			k = self.k_norm(k)
+		return k, v
+
+	def attend_slots(self, h: torch.Tensor, k_t: torch.Tensor, v_t: torch.Tensor) -> torch.Tensor:
+		"""h [B, L, D], k_t/v_t [B, L or 1, K, H, Dh] -> h + gated local slot attention."""
+		B, L, D = h.shape
+		q = self.q(self.norm_q(h)).view(B, L, self.n_heads, self.head_dim)
+		if self.q_norm is not None:
+			q = self.q_norm(q)
+		if k_t.shape[1] == 1 and L > 1:
+			k_t = k_t.expand(B, L, -1, -1, -1)
+			v_t = v_t.expand(B, L, -1, -1, -1)
+		scores = torch.einsum("blhd,blkhd->blkh", q, k_t).float() * (self.head_dim ** -0.5)
+		w = torch.softmax(scores, dim=2).to(h.dtype)
+		y = torch.einsum("blkh,blkhd->blhd", w, v_t).reshape(B, L, D)
+		return h + self.gate * self.o(y)
+
+	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor) -> torch.Tensor:
+		k_c, v_c = self.project_slots(ctx)  # [B, C_ctx, K, H, Dh]
+		if avail.ndim == 1:
+			k_t, v_t = k_c[:, avail], v_c[:, avail]
+		else:
+			B, T = avail.shape
+			idx = avail[:, :, None, None, None].expand(B, T, self.n_slots, self.n_heads, self.head_dim)
+			k_t = torch.gather(k_c, 1, idx)
+			v_t = torch.gather(v_c, 1, idx)
+		return self.attend_slots(h, k_t, v_t)
+
+
 _mask_cache = {}
 
 

@@ -1,0 +1,67 @@
+# LUMEN v4 40M (~40.15M params, matched <0.5% to baseline_40m 39.99M) — ZERO Global Cross-Attention!
+# - Multi-head intra-patch attention pooling + intra-patch pos embeddings (pooler="multihead")
+# - O(T) Multi-Slot Local Concept Unpacker (dec_multi_slot_layer=1, K=4 slots, ZERO cross-KV-cache!)
+#   Projects concepts once at concept resolution (4x fewer matmuls) -> unpacks K=4 slots per patch
+# - Exact causal boundary shift (decoder_shift="exact") + O(T) direct concept injection
+# - Asymmetric Language I/O (enc=2, dec=4 @ d_lang=512) + Residual Core (d_core=640, 3L, R=6)
+# - ContextMemory at loop 0 only + Monotonic MoR (target=4.5) + BLT Entropy Patcher (thr=2.5b)
+# Directly comparable to baseline_40m.toml (39.99M), lumen_40m_blt (v1), v2, v3 at 1600 steps (104.9M B).
+[model]
+model_type = "lumen"
+d_lang = 512
+n_heads_lang = 8
+enc_layers = 2
+dec_layers = 4
+local_window = 512
+patcher = "entropy"
+patch_size = 4
+entropy_threshold = 2.5
+entropy_delta = 0.0
+max_patch_size = 16
+entropy_max_concepts = 704
+entropy_model_config = "configs/baseline_nano_matched.toml"
+entropy_model_ckpt = "runs/baseline_nano_matched/model.safetensors"
+pooler = "multihead"
+decoder_mode = "direct"
+decoder_shift = "exact"
+dec_rope_cross_layer = -1
+dec_multi_slot_layer = 1
+dec_multi_slot_k = 4
+use_qk_norm = true
+use_flex_attention = true
+d_core = 640
+n_heads_core = 10
+core_layers = 3
+n_loops = 6
+beta_init = 0.1
+core_residual_loop = true
+use_context_memory = true
+context_chunk_size = 64
+context_all_loops = false
+memory_gate_init = 0.1
+use_router = true
+router_mode = "monotonic"
+router_ponder_weight = 1e-3
+router_balance_weight = 1e-2
+router_target_depth = 4.5
+max_seq_len = 4096
+
+[train]
+dataset = "fineweb-edu"
+train_bytes = 1_000_000_000
+val_bytes = 5_000_000
+seq_len = 2048
+batch_size = 8
+grad_accum = 4
+steps = 1600
+warmup = 160
+learn_rate = 2.5e-3
+weight_decay = 0.05
+lr_schedule = "wsd"
+cooldown_ratio = 0.35
+grad_ckpt = true
+compile = true
+eval_every = 200
+eval_batches = 40
+save_every = 800
+out_dir = "runs/lumen_40m_v4"

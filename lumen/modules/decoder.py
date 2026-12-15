@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import Block, ConceptRoPECrossAttn, GatedResidual, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
+from .common import Block, ConceptRoPECrossAttn, GatedResidual, KVCache, MultiSlotLocalCross, RMSNorm, RotaryEmbedding, chunk_causal_mask, patch_block_mask, sliding_block_mask, sliding_causal_mask
 
 
 class ByteDecoder(nn.Module):
@@ -15,9 +15,11 @@ class ByteDecoder(nn.Module):
 		self.mode = cfg.decoder_mode
 		self.shift = cfg.decoder_shift
 		self.rope_cross_layer = cfg.dec_rope_cross_layer
+		self.multi_slot_layer = cfg.dec_multi_slot_layer
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
 		self.rope_cross = None
+		self.multi_slot = None
 		if self.mode == "direct":
 			self.layers = nn.ModuleList(
 				Block(d, cfg.n_heads_lang, rope, qk_norm=cfg.use_qk_norm)
@@ -31,6 +33,12 @@ class ByteDecoder(nn.Module):
 				self.rope_cross = ConceptRoPECrossAttn(
 					d, cfg.n_heads_lang, cfg.d_core,
 					max_concepts=concept_rope_max, rope_base=cfg.rope_base, qk_norm=cfg.use_qk_norm
+				)
+			if self.multi_slot_layer >= 0:
+				assert self.multi_slot_layer < cfg.dec_layers
+				self.multi_slot = MultiSlotLocalCross(
+					d, cfg.n_heads_lang, cfg.d_core,
+					n_slots=cfg.dec_multi_slot_k, qk_norm=cfg.use_qk_norm
 				)
 		elif self.mode == "cross":
 			self.layers = nn.ModuleList(
@@ -98,6 +106,11 @@ class ByteDecoder(nn.Module):
 						h = checkpoint(self.rope_cross, h, ctx, avail, rc_bm, use_reentrant=False)
 					else:
 						h = self.rope_cross(h, ctx, avail, ctx_block_mask=rc_bm)
+				if self.multi_slot is not None and i == self.multi_slot_layer:
+					if self.grad_ckpt and self.training:
+						h = checkpoint(self.multi_slot, h, ctx, avail, use_reentrant=False)
+					else:
+						h = self.multi_slot(h, ctx, avail)
 			return self.lm_head(self.norm(h))
 
 		C = ctx.shape[1]
@@ -129,7 +142,8 @@ class ByteDecoder(nn.Module):
 	def forward_cached(
 		self, h_bytes: torch.Tensor, self_kv: list[KVCache], cross_kv: list[KVCache] | None,
 		pos_offset: int, ctx_mask: torch.Tensor | None = None, c_lang: torch.Tensor | None = None,
-		rope_cross_kv: KVCache | None = None, avail: int | torch.Tensor | None = None
+		rope_cross_kv: KVCache | None = None, avail: int | torch.Tensor | None = None,
+		slot_kv: tuple[torch.Tensor, torch.Tensor] | None = None
 	) -> torch.Tensor:
 		"""Incremental byte decoder: h_bytes [B, L, d_lang] -> logits [B, L, 256]."""
 		_, L, _ = h_bytes.shape
@@ -145,6 +159,8 @@ class ByteDecoder(nn.Module):
 				h = layer.forward_cached(h, skv, pos_offset, window=window, mask=mask)
 				if self.rope_cross is not None and i == self.rope_cross_layer:
 					h = self.rope_cross.forward_cached(h, rope_cross_kv, avail, mask=ctx_mask)
+				if self.multi_slot is not None and i == self.multi_slot_layer:
+					h = self.multi_slot.attend_slots(h, slot_kv[0], slot_kv[1])
 			return self.lm_head(self.norm(h))
 
 		h = h_bytes

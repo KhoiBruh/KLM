@@ -30,6 +30,8 @@ class ModelConfig:
 	decoder_mode: str = "cross"  # "cross" (global cross-attn) | "direct" (O(T) gated concept injection)
 	decoder_shift: str = "patch"  # "patch" (t//P) | "exact" ((t+1)//P or pid[t+1], zero boundary lag)
 	dec_rope_cross_layer: int = -1  # >=0: add 1 Concept-RoPE cross-attn layer after this decoder layer (direct mode)
+	dec_multi_slot_layer: int = -1  # >=0: add O(T) Multi-Slot Local Cross-Attn (K slots, 0 cross-KV) after this layer
+	dec_multi_slot_k: int = 4  # number of unpacked local slots per concept in MultiSlotLocalCross
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
