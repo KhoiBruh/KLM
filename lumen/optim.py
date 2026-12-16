@@ -116,6 +116,93 @@ class Muon(torch.optim.Optimizer):
 		return loss
 
 
+class SparseRowRMS(torch.optim.Optimizer):
+	"""Lazy row-wise adaptive optimizer for massive sparse PKM tables (O(N) state = 8 bytes/slot).
+
+	Only updates rows touched by the current sparse gradient, tracking per-slot hit count
+	row_t[i] and EMA squared grad row_v[i] so rarely-visited slots learn fast without
+	wasting VRAM or decaying untouched facts.
+	"""
+
+	def __init__(
+		self,
+		params,
+		lr: float = 1e-2,
+		beta2: float = 0.99,
+		eps: float = 1e-8,
+		max_row_norm: float = 1.0,
+		weight_decay: float = 0.0,
+	):
+		super().__init__(
+			params, dict(
+				lr=lr, beta2=beta2, eps=eps,
+				max_row_norm=max_row_norm, weight_decay=weight_decay
+			)
+		)
+
+	@torch.no_grad()
+	def step(self, closure=None):
+		loss = closure() if closure is not None else None
+		for group in self.param_groups:
+			lr = group["lr"]
+			beta2 = group["beta2"]
+			eps = group["eps"]
+			max_norm = group["max_row_norm"]
+			wd = group["weight_decay"]
+
+			for p in group["params"]:
+				if p.grad is None:
+					continue
+				state = self.state[p]
+				n_rows = p.shape[0]
+				if "row_v" not in state:
+					state["row_v"] = torch.zeros(n_rows, device=p.device, dtype=torch.float32)
+					state["row_t"] = torch.zeros(n_rows, device=p.device, dtype=torch.float32)
+
+				row_v = state["row_v"]
+				row_t = state["row_t"]
+
+				if p.grad.is_sparse:
+					g = p.grad.coalesce()
+					u_idx = g.indices()[0]
+					if u_idx.numel() == 0:
+						continue
+					u_val = g.values().float()
+					if max_norm > 0:
+						norms = u_val.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+						scale = (max_norm / norms).clamp(max=1.0)
+						u_val = u_val * scale
+					g_sq = u_val.pow(2).mean(dim=-1)
+					t_new = row_t.index_select(0, u_idx) + 1.0
+					v_new = beta2 * row_v.index_select(0, u_idx) + (1.0 - beta2) * g_sq
+					row_t.index_copy_(0, u_idx, t_new)
+					row_v.index_copy_(0, u_idx, v_new)
+					v_hat = v_new / (1.0 - beta2 ** t_new)
+					delta = -lr * u_val / (v_hat.sqrt().unsqueeze(-1) + eps)
+					if wd > 0:
+						delta = delta - (lr * wd) * p.index_select(0, u_idx).float()
+					p.index_add_(0, u_idx, delta.to(p.dtype))
+				else:
+					g_val = p.grad.float()
+					if max_norm > 0:
+						norms = g_val.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+						g_val = g_val * (max_norm / norms).clamp(max=1.0)
+					g_sq = g_val.pow(2).mean(dim=-1)
+					row_t.add_(1.0)
+					row_v.mul_(beta2).add_(g_sq, alpha=1.0 - beta2)
+					v_hat = row_v / (1.0 - beta2 ** row_t)
+					if wd > 0:
+						p.mul_(1.0 - lr * wd)
+					p.add_((-lr * g_val / (v_hat.sqrt().unsqueeze(-1) + eps)).to(p.dtype))
+
+		return loss
+
+
+def _is_sparse_pkm_param(model: nn.Module, name: str) -> bool:
+	sm = getattr(getattr(model, "core", None), "static_memory", None)
+	return sm is not None and sm.sparse and name.endswith("static_memory.pkm_values.weight")
+
+
 def split_params(model: nn.Module):
 	muon, adamw = [], []
 	for name, p in model.named_parameters():
@@ -130,12 +217,39 @@ def split_params(model: nn.Module):
 	return muon, adamw
 
 
+def split_params_detailed(model: nn.Module):
+	"""Partition trainable params into (muon, adamw_base, adamw_pkm, sparse_pkm)."""
+	muon, adamw_base, adamw_pkm, sparse_pkm = [], [], [], []
+	for name, p in model.named_parameters():
+		if not p.requires_grad:
+			continue
+		if _is_sparse_pkm_param(model, name):
+			sparse_pkm.append((name, p))
+		elif "static_memory." in name:
+			adamw_pkm.append((name, p))
+		elif p.ndim == 2 and not any(k in name for k in ADAMW_KEYWORDS):
+			muon.append((name, p))
+		else:
+			adamw_base.append((name, p))
+	return muon, adamw_base, adamw_pkm, sparse_pkm
+
+
+def clip_dense_grad_norm_(model: nn.Module, max_norm: float) -> torch.Tensor:
+	"""Clip grad norm over dense parameters only (sparse PKM rows clip per-row inside SparseRowRMS)."""
+	dense_params = [p for p in model.parameters() if p.grad is not None and not p.grad.is_sparse]
+	if not dense_params:
+		return torch.tensor(0.0)
+	return torch.nn.utils.clip_grad_norm_(dense_params, max_norm)
+
+
 def build_optimizers(
 	model: nn.Module,
 	learn_rate: float,
-	weight_decay: float = 0.0
+	weight_decay: float = 0.0,
+	pkm_lr_mult: float = 5.0,
+	pkm_key_lr_mult: float = 2.0,
 ):
-	muon, adamw = split_params(model)
+	muon, adamw_base, adamw_pkm, sparse_pkm = split_params_detailed(model)
 	opts = []
 	if muon:
 		opts.append(
@@ -146,14 +260,34 @@ def build_optimizers(
 			)
 		)
 
-	if adamw:
+	adamw_groups = []
+	if adamw_base:
+		adamw_groups.append({"params": [p for _, p in adamw_base], "lr": learn_rate})
+	if adamw_pkm:
+		pkm_val_dense = [p for n, p in adamw_pkm if "pkm_values" in n]
+		pkm_key_dense = [p for n, p in adamw_pkm if "pkm_values" not in n]
+		if pkm_key_dense:
+			adamw_groups.append({"params": pkm_key_dense, "lr": learn_rate * pkm_key_lr_mult})
+		if pkm_val_dense:
+			adamw_groups.append({"params": pkm_val_dense, "lr": learn_rate * pkm_lr_mult})
+
+	if adamw_groups:
+		all_adam_p = [p for g in adamw_groups for p in g["params"]]
 		opts.append(
 			torch.optim.AdamW(
-				[p for _, p in adamw],
-				learn_rate,
-				(0.9, 0.95),
+				adamw_groups,
+				lr=learn_rate,
+				betas=(0.9, 0.95),
 				weight_decay=0.0,
-				fused=all(p.is_cuda for _, p in adamw)
+				fused=all(p.is_cuda for p in all_adam_p)
+			)
+		)
+
+	if sparse_pkm:
+		opts.append(
+			SparseRowRMS(
+				[p for _, p in sparse_pkm],
+				lr=learn_rate * pkm_lr_mult,
 			)
 		)
 

@@ -59,6 +59,7 @@ class EntropyPatcher(nn.Module):
 			p.requires_grad_(False)
 		self.ent_lm.eval()
 		self._last_stats: dict[str, float] = {}
+		self._stat_tensors: tuple[torch.Tensor, torch.Tensor, int] | None = None
 
 	@staticmethod
 	def _build_entropy_lm(cfg):
@@ -128,11 +129,9 @@ class EntropyPatcher(nn.Module):
 
 		pids = pids_ext[:, :-1]
 		avail = pids_ext[:, 1:]
-		self._last_stats = dict(
-			avg_patch_len=float(T / (pids[:, -1].float().mean().item() + 1.0)),
-			max_concepts=float(pids.max().item() + 1),
-			entropy_mean=float(H_all[:, :-1].mean().item()) if T > 1 else float(H_all.mean().item()),
-		)
+		# Defer .item() GPU->CPU syncs until health_stats() is queried at eval time.
+		h_slice = H_all[:, :-1] if T > 1 else H_all
+		self._stat_tensors = (pids[:, -1].detach(), h_slice.detach(), T)
 		return pids, avail
 
 	@torch.compiler.disable
@@ -145,6 +144,14 @@ class EntropyPatcher(nn.Module):
 		return pids
 
 	def health_stats(self) -> dict[str, float]:
+		if self._stat_tensors is not None:
+			last_pid, h_slice, T = self._stat_tensors
+			self._last_stats = dict(
+				avg_patch_len=float(T / (last_pid.float().mean().item() + 1.0)),
+				max_concepts=float(last_pid.max().item() + 1),
+				entropy_mean=float(h_slice.mean().item()),
+			)
+			self._stat_tensors = None
 		return dict(self._last_stats)
 
 	def init_cache(self) -> EntropyPatcherCache:

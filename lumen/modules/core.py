@@ -54,12 +54,26 @@ class LoopedCore(nn.Module):
 		self.static_memory = StaticMemory(cfg) if cfg.use_static_memory else None
 		self.context_memory = ContextMemory(cfg) if cfg.use_context_memory else None
 		self.router = HaltingRouter(cfg) if cfg.use_router else None
-		self.static_read_loops = {cfg.n_loops // 2}
+		self.active_loops = cfg.active_loops if getattr(cfg, "active_loops", 0) > 0 else cfg.n_loops
+		assert 1 <= self.active_loops <= cfg.n_loops, f"active_loops={self.active_loops} not in [1, {cfg.n_loops}]"
+		self.pkm_placement = getattr(cfg, "pkm_placement", "in_loop")
+		assert self.pkm_placement in ("in_loop", "post_core"), f"unknown pkm_placement {self.pkm_placement!r}"
+		self.bypass_pkm = bool(getattr(cfg, "bypass_pkm", False))
+		self.bypass_context_memory = bool(getattr(cfg, "bypass_context_memory", False))
+		self.bypass_router = bool(getattr(cfg, "bypass_router", False))
+		raw_pkm_loops = getattr(cfg, "pkm_read_loops", "").strip()
+		if raw_pkm_loops:
+			self.static_read_loops = {int(tok.strip()) for tok in raw_pkm_loops.split(",") if tok.strip()}
+			for idx in self.static_read_loops:
+				assert 0 <= idx < cfg.n_loops, f"pkm_read_loops index {idx} out of range [0, {cfg.n_loops})"
+		else:
+			self.static_read_loops = {cfg.n_loops // 2}
 		self.cm_loops = None if cfg.context_all_loops else {0}
 		self.residual_loop = cfg.core_residual_loop
 		self.monotonic_router = (cfg.router_mode == "monotonic")
 		self.core_window = cfg.core_window
 		self.grad_ckpt = False
+		self.kfill_no_grad_before = 0
 
 	def _block(self, z, mask=None):
 		for layer in self.layers:
@@ -123,24 +137,30 @@ class LoopedCore(nn.Module):
 		return self.out_norm(torch.cat(chunk_outs, dim=1))
 
 	def _loop_step(
-		self, h, h0, step_e, mask, use_static: bool, use_ctx: bool,
-		surv: torch.Tensor | None, is_first_mono: bool
+		self, h, h0, step_e, mask, use_static: bool, use_ctx: bool, use_router: bool,
+		surv: torch.Tensor | None, is_first_mono: bool, want_pkm_aux: bool = False
 	):
 		z = self.in_norm(h + self.beta * h0 + step_e)
+		pkm_aux = None
 		if use_static:
-			z = self.static_memory(z)
+			if want_pkm_aux:
+				z, pkm_aux = self.static_memory(z, return_aux=True)
+			else:
+				z = self.static_memory(z)
 		if use_ctx:
 			z = self.context_memory(z)
 		h_blk = self._block(z, mask)
 		delta = (h_blk - z) if self.residual_loop else (h_blk - h)
-		if self.router is not None:
+		if use_router:
 			if is_first_mono:
 				w = surv
 			else:
 				p = self.router(z)
 				w = (surv * p) if self.monotonic_router else p
-			return h + w.unsqueeze(-1).to(h.dtype) * delta, w
-		return h + delta
+			h_out = h + w.unsqueeze(-1).to(h.dtype) * delta
+			return (h_out, w, pkm_aux) if want_pkm_aux else (h_out, w)
+		h_out = h + delta
+		return (h_out, pkm_aux) if want_pkm_aux else h_out
 
 	def forward(self, h0: torch.Tensor, return_aux: bool = False):
 		h = h0
@@ -148,47 +168,96 @@ class LoopedCore(nn.Module):
 			sliding_causal_mask(h0.shape[1], self.core_window, h0.device)
 			if (self.core_window > 0 and h0.shape[1] > self.core_window) else None
 		)
-		ps = [] if self.router is not None else None
-		hard_exit = (self.router is not None) and (not self.training) and (self.router.threshold > 0.0)
-		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
-		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (self.router is not None and not hard_exit) else None
+		rt = None if self.bypass_router else self.router
+		sm = None if self.bypass_pkm else self.static_memory
+		cm = None if self.bypass_context_memory else self.context_memory
 
-		for r in range(self.cfg.n_loops):
-			use_static = self.static_memory is not None and r in self.static_read_loops
-			use_ctx = self.context_memory is not None and (self.cm_loops is None or r in self.cm_loops)
+		ps = [] if rt is not None else None
+		pkm_aux_terms = []
+		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
+		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
+		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (rt is not None and not hard_exit) else None
+		want_pkm_aux = return_aux and sm is not None and sm.balance_weight > 0.0
+		no_grad_cut = self.kfill_no_grad_before if self.training else 0
+		use_router = rt is not None
+
+		for r in range(self.active_loops):
+			use_static = sm is not None and self.pkm_placement == "in_loop" and r in self.static_read_loops
+			use_ctx = cm is not None and (self.cm_loops is None or r in self.cm_loops)
 			is_first_mono = self.monotonic_router and (r == 0)
 			step_e = self.step_emb.weight[r]
+			if r < no_grad_cut:
+				with torch.no_grad():
+					res = self._loop_step(h, h0, step_e, mask, use_static, use_ctx, use_router, surv, is_first_mono, False)
+					if use_router:
+						h, w = res
+						if self.monotonic_router:
+							surv = w
+						ps.append(w)
+					else:
+						h = res
+				continue
+			if no_grad_cut > 0 and r == no_grad_cut:
+				h = h.detach()
+				h0 = h0.detach()
+				if surv is not None:
+					surv = surv.detach()
+
 			if hard_exit:
 				z = self.in_norm(h + self.beta * h0 + step_e)
 				if use_static:
-					z = self.static_memory(z)
+					z = sm(z)
 				if use_ctx:
-					z = self.context_memory(z)
+					z = cm(z)
 				if not is_first_mono:
-					p = self.router(z)
-					active = active & (p >= self.router.threshold)
+					p = rt(z)
+					active = active & (p >= rt.threshold)
 				ps.append(active.float())
 				h_blk = self._block(z, mask)
 				delta = (h_blk - z) if self.residual_loop else (h_blk - h)
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
 			else:
+				step_pkm_aux = want_pkm_aux and use_static
 				if self.grad_ckpt and self.training:
 					res = checkpoint(
-						self._loop_step, h, h0, step_e, mask, use_static, use_ctx, surv, is_first_mono,
+						self._loop_step, h, h0, step_e, mask, use_static, use_ctx, use_router, surv, is_first_mono, step_pkm_aux,
 						use_reentrant=False
 					)
 				else:
-					res = self._loop_step(h, h0, step_e, mask, use_static, use_ctx, surv, is_first_mono)
-				if self.router is not None:
-					h, w = res
+					res = self._loop_step(h, h0, step_e, mask, use_static, use_ctx, use_router, surv, is_first_mono, step_pkm_aux)
+				if use_router:
+					if step_pkm_aux:
+						h, w, pa = res
+						if pa is not None:
+							pkm_aux_terms.append(pa)
+					else:
+						h, w = res
 					if self.monotonic_router:
 						surv = w
 					ps.append(w)
 				else:
-					h = res
+					if step_pkm_aux:
+						h, pa = res
+						if pa is not None:
+							pkm_aux_terms.append(pa)
+					else:
+						h = res
+
+		if sm is not None and self.pkm_placement == "post_core":
+			if no_grad_cut >= self.active_loops:
+				h = h.detach()
+			if want_pkm_aux:
+				h, pa = sm(h, return_aux=True)
+				if pa is not None:
+					pkm_aux_terms.append(pa)
+			else:
+				h = sm(h)
 
 		out = self.out_norm(h)
-		aux = self.router.compute_aux_loss(ps) if self.router is not None else None
+		aux = rt.compute_aux_loss(ps) if (rt is not None and no_grad_cut < self.active_loops) else None
+		if pkm_aux_terms:
+			pkm_aux_total = sum(pkm_aux_terms) / len(pkm_aux_terms)
+			aux = pkm_aux_total if aux is None else (aux + pkm_aux_total)
 		if return_aux:
 			return out, aux
 		return out
@@ -256,17 +325,20 @@ class LoopedCore(nn.Module):
 			mask = chunk_causal_mask(K, pos + K - kv_start, pos, kv_start, window, h0.device)
 
 		h = h0
-		hard_exit = (self.router is not None) and (not self.training) and (self.router.threshold > 0.0)
+		rt = None if self.bypass_router else self.router
+		sm = None if self.bypass_pkm else self.static_memory
+		cm = None if self.bypass_context_memory else self.context_memory
+		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
-		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (self.router is not None and not hard_exit) else None
+		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (rt is not None and not hard_exit) else None
 
-		for r in range(self.cfg.n_loops):
-			use_static = self.static_memory is not None and r in self.static_read_loops
-			use_ctx = self.context_memory is not None and (self.cm_loops is None or r in self.cm_loops)
+		for r in range(self.active_loops):
+			use_static = sm is not None and self.pkm_placement == "in_loop" and r in self.static_read_loops
+			use_ctx = cm is not None and (self.cm_loops is None or r in self.cm_loops)
 			is_first_mono = self.monotonic_router and (r == 0)
 			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
 			if use_static:
-				z = self.static_memory(z)
+				z = sm(z)
 			if use_ctx:
 				z = self._context_memory_cached(z, r, cache)
 
@@ -274,20 +346,23 @@ class LoopedCore(nn.Module):
 			delta = (h_blk - z) if self.residual_loop else (h_blk - h)
 			if hard_exit:
 				if not is_first_mono:
-					p = self.router(z)
-					active = active & (p >= self.router.threshold)
+					p = rt(z)
+					active = active & (p >= rt.threshold)
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
-			elif self.router is not None:
+			elif rt is not None:
 				if is_first_mono:
 					w = surv
 				else:
-					p = self.router(z)
+					p = rt(z)
 					w = (surv * p) if self.monotonic_router else p
 					if self.monotonic_router:
 						surv = w
 				h = h + w.unsqueeze(-1).to(h.dtype) * delta
 			else:
 				h = h + delta
+
+		if sm is not None and self.pkm_placement == "post_core":
+			h = sm(h)
 
 		cache.concept_pos = pos + K
 		return self.out_norm(h)

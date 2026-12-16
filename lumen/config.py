@@ -44,7 +44,8 @@ class ModelConfig:
 	d_core: int = 256
 	n_heads_core: int = 4
 	core_layers: int = 2  # layers in the shared block
-	n_loops: int = 4  # R
+	n_loops: int = 4  # R (total allocated loop steps in step_emb)
+	active_loops: int = 0  # 0 = full n_loops; 1..n_loops = Loop Curriculum (fast early pretrain)
 	beta_init: float = 1.0
 	core_residual_loop: bool = False  # True: h = h + delta (preserves residual stream magnitude)
 	ffn_mult: float = 8 / 3
@@ -59,6 +60,16 @@ class ModelConfig:
 	pkm_subkeys: int = 64
 	pkm_topk: int = 32
 	pkm_candidates: int = 16
+	pkm_sparse: bool = True  # single flattened EmbeddingBag(sparse=True) for O(touched) VRAM/updates
+	pkm_query_noise: float = 0.0  # training-only Gaussian jitter on PKM queries to boost slot coverage
+	pkm_balance_weight: float = 0.0  # auxiliary subkey load-balancing loss weight
+	pkm_read_loops: str = ""  # comma-separated loop indices (e.g. "2" or "1,3"); "" -> {n_loops // 2}
+	pkm_placement: str = "in_loop"  # "in_loop" | "post_core" (100% Core in no_grad during Knowledge-Fill!)
+	# Fast-pretrain stage bypasses (keep weights in checkpoint for strict=True transfer, skip compute)
+	bypass_pkm: bool = False
+	bypass_context_memory: bool = False
+	bypass_fast_mem: bool = False
+	bypass_router: bool = False
 	# Contextual memory (Fast Weights / Gated DeltaNet, stage 3)
 	context_chunk_size: int = 64
 	context_heads: int = 0  # 0 = use n_heads_core
@@ -83,7 +94,8 @@ class ModelConfig:
 
 @dataclass
 class TrainConfig:
-	dataset: str = "tinystories"  # "tinystories" | "fineweb-edu"
+	train_mode: str = "pretrain"  # "pretrain" | "knowledge_fill" | "sft"
+	dataset: str = "tinystories"  # single name or weighted mix "wikipedia:0.5,fineweb-edu:0.5"
 	data_dir: str = "data"
 	train_bytes: int = 200_000_000
 	val_bytes: int = 2_000_000
@@ -92,7 +104,9 @@ class TrainConfig:
 	grad_accum: int = 1
 	steps: int = 5000
 	warmup: int = 200
-	learn_rate: float = 3e-3  # single LR shared by Muon and AdamW
+	learn_rate: float = 3e-3  # base LR for Muon and AdamW
+	pkm_lr_mult: float = 5.0  # LR multiplier for sparse PKM value slots
+	pkm_key_lr_mult: float = 2.0  # LR multiplier for PKM keys/norms/gate
 	min_lr_ratio: float = 0.1  # cosine floor, fraction of peak LR
 	ema_decay: float = 0.0  # >0: save EMA weights instead of raw final weights
 	lr_schedule: str = "cosine"  # "cosine" | "wsd" (constant, then linear cooldown)
@@ -101,6 +115,10 @@ class TrainConfig:
 	grad_clip: float = 1.0
 	z_loss: float = 1e-4
 	grad_ckpt: bool = False
+	freeze_policy: str = "auto"  # "auto" | "none" | "kfill" | "kfill_with_head" | "sft_freeze_pkm"
+	init_from: str = ""  # optional safetensors checkpoint to initialize weights from
+	resume: bool = False  # resume from out_dir/trainer_state.pt when present
+	backup_dir: str = ""  # "" = off | "auto" = Google Drive KLM_Workspace/runs if mounted | custom root path
 	dtype: str = "bf16"
 	eval_every: int = 250
 	eval_batches: int = 20

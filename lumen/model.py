@@ -84,6 +84,7 @@ class LumenModel(nn.Module):
 		self.encoder = ByteEncoder(cfg)
 		self.core = LoopedCore(cfg)
 		self.decoder = ByteDecoder(cfg)
+		self.kfill_no_grad_encoder = False
 		_init_weights(self)
 		nn.init.normal_(self.core.step_emb.weight, std=self.core.step_emb.weight.shape[1] ** -0.5)
 		if cfg.tie_embeddings:
@@ -94,6 +95,71 @@ class LumenModel(nn.Module):
 		self.core.grad_ckpt = on
 		self.decoder.grad_ckpt = on
 
+	def apply_freeze_policy(self, policy: str) -> None:
+		"""Configure trainable parameters and no_grad fast paths for Pretrain / Knowledge-Fill / SFT."""
+		self.kfill_no_grad_encoder = False
+		self.core.kfill_no_grad_before = 0
+
+		def _is_frozen_ent(name: str) -> bool:
+			return name.startswith("patcher.ent_lm.")
+
+		def _apply_bypasses():
+			if self.core.bypass_pkm and self.core.static_memory is not None:
+				for p in self.core.static_memory.parameters():
+					p.requires_grad_(False)
+			if self.core.bypass_context_memory and self.core.context_memory is not None:
+				for p in self.core.context_memory.parameters():
+					p.requires_grad_(False)
+			if self.core.bypass_router and self.core.router is not None:
+				for p in self.core.router.parameters():
+					p.requires_grad_(False)
+			if self.decoder.bypass_fast_mem and self.decoder.fast_mem is not None:
+				for p in self.decoder.fast_mem.parameters():
+					p.requires_grad_(False)
+
+		if policy in ("none", "pretrain"):
+			for name, p in self.named_parameters():
+				p.requires_grad_(not _is_frozen_ent(name))
+			_apply_bypasses()
+			return
+
+		if policy in ("kfill", "kfill_with_head"):
+			if self.core.static_memory is None:
+				raise ValueError(f"freeze_policy={policy!r} requires use_static_memory=True")
+			for _, p in self.named_parameters():
+				p.requires_grad_(False)
+			for _, p in self.core.static_memory.named_parameters():
+				p.requires_grad_(True)
+			if policy == "kfill_with_head":
+				for mod in (self.core.out_norm, self.decoder.norm, self.decoder.lm_head):
+					for _, p in mod.named_parameters():
+						p.requires_grad_(True)
+				if self.decoder.concept_gate is not None:
+					for _, p in self.decoder.concept_gate.named_parameters():
+						p.requires_grad_(True)
+			# Encoder and loops before PKM are 100% frozen: skip their autograd graphs!
+			self.kfill_no_grad_encoder = True
+			if self.core.pkm_placement == "post_core":
+				self.core.kfill_no_grad_before = self.core.active_loops
+			else:
+				self.core.kfill_no_grad_before = min(self.core.static_read_loops)
+			_apply_bypasses()
+			return
+
+		if policy == "sft_freeze_pkm":
+			for name, p in self.named_parameters():
+				if _is_frozen_ent(name):
+					p.requires_grad_(False)
+				elif "static_memory.pkm_" in name:
+					# Freeze PKM values & keys to prevent catastrophic forgetting; keep PKM gate trainable!
+					p.requires_grad_(False)
+				else:
+					p.requires_grad_(True)
+			_apply_bypasses()
+			return
+
+		raise ValueError(f"Unknown freeze_policy {policy!r}")
+
 	def forward(self, x: torch.Tensor, return_aux: bool = False):
 		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
 		if self.decoder.shift == "exact":
@@ -101,7 +167,13 @@ class LumenModel(nn.Module):
 		else:
 			patch_ids = self.patcher.patch_ids(x)
 			avail = patch_ids
-		h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
+		if self.kfill_no_grad_encoder and self.training:
+			with torch.no_grad():
+				h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
+			h_bytes = h_bytes.detach()
+			h0 = h0.detach()
+		else:
+			h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
 		if return_aux:
 			h, aux = self.core(h0, return_aux=True)
 			return self.decoder(h_bytes, h, patch_ids, avail=avail), aux
@@ -137,7 +209,7 @@ class LumenModel(nn.Module):
 				sk, sv = self.decoder.multi_slot.project_slots(concepts)
 				cache.cur_slot_kv = (sk[:, -1:], sv[:, -1:])
 				new_slots = (sk, sv)
-			if self.decoder.fast_mem is not None:
+			if self.decoder.fast_mem is not None and not self.decoder.bypass_fast_mem:
 				if cache.fast_mem_state is None:
 					cache.fast_mem_state = self.decoder.fast_mem.init_state(B, concepts.device)
 				cache.fast_mem_state = self.decoder.fast_mem.write_steps(concepts, cache.fast_mem_state)
@@ -545,14 +617,29 @@ def build_model(cfg: ModelConfig) -> nn.Module:
 	raise ValueError(f"unknown model_type {cfg.model_type}")
 
 
-def lm_loss(logits, targets, z_loss: float = 0.0):
-	"""Returns (total_loss, ce_nats). BPB = ce / ln 2."""
+def lm_loss(logits, targets, z_loss: float = 0.0, loss_mask: torch.Tensor | None = None):
+	"""Returns (total_loss, ce_nats). BPB = ce / ln 2.
+
+	If loss_mask [B, T] (0/1 bool or float) is given, computes CE and z-loss only on masked positions.
+	"""
 	logits = logits.float()
-	ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long())
+	if loss_mask is None:
+		ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long())
+		total = ce
+		if z_loss:
+			total = total + z_loss * torch.logsumexp(logits, -1).pow(2).mean()
+		return total, ce
+
+	mask = loss_mask.float().reshape(-1)
+	denom = mask.sum().clamp_min(1.0)
+	ce_tok = F.cross_entropy(
+		logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).long(), reduction="none"
+	)
+	ce = (ce_tok * mask).sum() / denom
 	total = ce
 	if z_loss:
-		total = total + z_loss * torch.logsumexp(logits, -1).pow(2).mean()
-
+		zl_tok = torch.logsumexp(logits, -1).pow(2).reshape(-1)
+		total = total + z_loss * ((zl_tok * mask).sum() / denom)
 	return total, ce
 
 
@@ -560,20 +647,51 @@ def bpb(ce_nats: float) -> float:
 	return ce_nats / math.log(2)
 
 
-def count_params(model: nn.Module) -> int:
+def count_params(model: nn.Module, include_frozen: bool = False) -> int:
+	if include_frozen:
+		return sum(
+			p.numel() for n, p in model.named_parameters()
+			if not n.startswith("patcher.ent_lm.")
+		)
 	return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-def flops_per_byte(model: nn.Module) -> float:
-	"""Approximate training FLOPs per byte (6 * effective params, loops counted R times).
+def count_pkm_params(model: nn.Module) -> int:
+	sm = getattr(getattr(model, "core", None), "static_memory", None)
+	if sm is None:
+		return 0
+	return sum(p.numel() for p in sm.parameters())
 
+
+def count_active_params(model: nn.Module) -> int:
+	"""Total model params excluding sparse PKM value table (and frozen entropy LM)."""
+	total = count_params(model, include_frozen=True)
+	sm = getattr(getattr(model, "core", None), "static_memory", None)
+	if sm is None:
+		return total
+	return total - sm.pkm_values.weight.numel()
+
+
+def flops_per_byte(model: nn.Module) -> float:
+	"""Approximate training FLOPs per byte (6 * active params, loops counted R times).
+
+	Excludes sparse PKM value table (only top-k slots are touched per concept).
 	Ignores attention-score FLOPs; good enough for matched-compute comparison.
 	"""
 	cfg = model.cfg
 	if isinstance(model, LumenModel):
-		enc = count_params(model.encoder)
-		dec = count_params(model.decoder)
-		core = count_params(model.core) * cfg.n_loops / cfg.patch_size
+		enc = sum(p.numel() for p in model.encoder.parameters())
+		dec = sum(p.numel() for p in model.decoder.parameters())
+		sm = model.core.static_memory
+		pkm_val = sm.pkm_values.weight.numel() if sm is not None else 0
+		core_dense = sum(p.numel() for p in model.core.parameters()) - pkm_val
+		# PKM compute per concept: 2 * n_subkeys * (dh/2) * h + topk * dh * h
+		pkm_active = 0
+		if sm is not None and not model.core.bypass_pkm:
+			n_pkm_reads = 1 if model.core.pkm_placement == "post_core" else len(model.core.static_read_loops)
+			pkm_active = n_pkm_reads * (sm.h * (sm.n * sm.dh + sm.topk * sm.dh))
+		avg_p = max(cfg.patch_size, 1)
+		core = (core_dense * model.core.active_loops + pkm_active) / avg_p
 		return 6 * (enc + dec + core)
 
-	return 6 * count_params(model)
+	return 6 * sum(p.numel() for p in model.parameters())

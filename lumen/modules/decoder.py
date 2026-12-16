@@ -17,6 +17,7 @@ class ByteDecoder(nn.Module):
 		self.rope_cross_layer = cfg.dec_rope_cross_layer
 		self.multi_slot_layer = cfg.dec_multi_slot_layer
 		self.fast_mem_layer = cfg.dec_fast_mem_layer
+		self.bypass_fast_mem = bool(getattr(cfg, "bypass_fast_mem", False))
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
 		self.rope_cross = None
@@ -120,7 +121,7 @@ class ByteDecoder(nn.Module):
 						h = checkpoint(self.multi_slot, h, ctx, avail, use_reentrant=False)
 					else:
 						h = self.multi_slot(h, ctx, avail)
-				if self.fast_mem is not None and i == self.fast_mem_layer:
+				if self.fast_mem is not None and not self.bypass_fast_mem and i == self.fast_mem_layer:
 					if self.grad_ckpt and self.training:
 						h = checkpoint(self.fast_mem, h, ctx, avail, use_reentrant=False)
 					else:
@@ -176,7 +177,7 @@ class ByteDecoder(nn.Module):
 					h = self.rope_cross.forward_cached(h, rope_cross_kv, avail, mask=ctx_mask)
 				if self.multi_slot is not None and i == self.multi_slot_layer:
 					h = self.multi_slot.attend_slots(h, slot_kv[0], slot_kv[1])
-				if self.fast_mem is not None and i == self.fast_mem_layer:
+				if self.fast_mem is not None and not self.bypass_fast_mem and i == self.fast_mem_layer:
 					if fast_mem_info[0] == "state":
 						h = self.fast_mem.read_state(h, fast_mem_info[1])
 					else:
