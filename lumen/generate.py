@@ -1,4 +1,4 @@
-"""Autoregressive byte generation with incremental KV-cache, advanced sampling, and streaming."""
+"""Autoregressive & lossless MTP self-speculative byte generation with incremental KV-cache and streaming."""
 from __future__ import annotations
 
 import codecs
@@ -34,12 +34,7 @@ def _apply_ngram_repetition_penalty(
 	ngram: int = 8,
 	window: int = 512,
 ) -> torch.Tensor:
-	"""Penalize next bytes that would repeat an existing n-gram suffix in recent output.
-
-	Unlike naive per-byte repetition penalty (which harms frequent ASCII letters/spaces),
-	suffix-matched n-gram penalty cleanly prevents degenerative byte loops while keeping
-	natural English/UTF-8 character frequencies intact.
-	"""
+	"""Penalize next bytes that would repeat an existing n-gram suffix in recent output."""
 	if penalty <= 1.0 or len(history) < ngram:
 		return logits
 	recent = history[-window:] if len(history) > window else history
@@ -60,7 +55,7 @@ def _apply_ngram_repetition_penalty(
 	return logits
 
 
-def sample_byte(
+def _filtered_probs(
 	logits: torch.Tensor,
 	temperature: float = 0.8,
 	top_k: int = 50,
@@ -69,12 +64,9 @@ def sample_byte(
 	repetition_penalty: float = 1.0,
 	history: list[int] | None = None,
 ) -> torch.Tensor:
-	"""Sample next byte [B, 1] with temperature, top-k, top-p, min-p, and n-gram rep penalty."""
+	"""Apply repetition penalty, temperature, top-k, min-p, top-p and return normalized probs [B, 256]."""
 	if repetition_penalty > 1.0 and history:
 		logits = _apply_ngram_repetition_penalty(logits, history, repetition_penalty)
-
-	if temperature <= 0:
-		return logits.argmax(-1, keepdim=True)
 
 	logits = logits / temperature
 
@@ -97,11 +89,260 @@ def sample_byte(
 		sorted_logits = sorted_logits.masked_fill(remove, -float("inf"))
 		logits = torch.full_like(logits, -float("inf")).scatter(-1, sorted_idx, sorted_logits)
 
-	return torch.multinomial(torch.softmax(logits, -1), 1)
+	return torch.softmax(logits, -1)
+
+
+def sample_byte(
+	logits: torch.Tensor,
+	temperature: float = 0.8,
+	top_k: int = 50,
+	top_p: float = 1.0,
+	min_p: float = 0.0,
+	repetition_penalty: float = 1.0,
+	history: list[int] | None = None,
+) -> torch.Tensor:
+	"""Sample next byte [B, 1] with temperature, top-k, top-p, min-p, and n-gram rep penalty."""
+	if temperature <= 0:
+		if repetition_penalty > 1.0 and history:
+			logits = _apply_ngram_repetition_penalty(logits, history, repetition_penalty)
+		return logits.argmax(-1, keepdim=True)
+
+	probs = _filtered_probs(
+		logits, temperature=temperature, top_k=top_k, top_p=top_p,
+		min_p=min_p, repetition_penalty=repetition_penalty, history=history,
+	)
+	return torch.multinomial(probs, 1)
 
 
 def _sample_byte(logits: torch.Tensor, temperature: float, top_k: int) -> torch.Tensor:
 	return sample_byte(logits, temperature=temperature, top_k=top_k)
+
+
+def _has_mtp(model) -> bool:
+	dec = getattr(model, "decoder", None)
+	return getattr(dec, "mtp", None) is not None and hasattr(model, "draft_mtp_step")
+
+
+@torch.no_grad()
+def _stream_generate_speculative(
+	model,
+	init_bytes: list[int],
+	max_new: int,
+	temperature: float,
+	top_k: int,
+	top_p: float,
+	min_p: float,
+	repetition_penalty: float,
+	device: str,
+	stop_byte: int | None,
+	stats: dict | None = None,
+) -> Iterator[int]:
+	"""Lossless MTP self-speculative byte decoding (exact greedy & exact Leviathan rejection sampling).
+
+	Uses zero-copy KV-cache snapshot/rollback with deferred commit so rejected steps do not
+	waste an extra forward pass. Produces 100% identical outputs to standard AR in greedy mode
+	and exact target distribution in stochastic mode.
+	"""
+	mtp_steps = model.decoder.mtp.mtp_steps
+	max_len = model.cfg.max_seq_len
+	keep = max(1, max_len // 2)
+	if len(init_bytes) > max_len:
+		init_bytes = init_bytes[-max_len:]
+
+	generated: list[int] = []
+	history = list(init_bytes)
+	cache = model.init_cache()
+	ctx0 = torch.tensor([init_bytes], dtype=torch.long, device=device)
+	logits, h_out = model.forward_cached(ctx0, cache, return_hidden=True)
+
+	if stats is not None:
+		stats["forward_calls"] = 1
+		stats["accepted_drafts"] = 0
+		stats["total_drafts"] = 0
+		stats["generated_bytes"] = 0
+
+	b0 = int(sample_byte(
+		logits[:, -1].float(), temperature=temperature, top_k=top_k, top_p=top_p,
+		min_p=min_p, repetition_penalty=repetition_penalty, history=generated,
+	).item())
+	if stop_byte is not None and b0 == stop_byte:
+		return
+	generated.append(b0)
+	history.append(b0)
+	if stats is not None:
+		stats["generated_bytes"] = len(generated)
+	yield b0
+	if len(generated) >= max_new:
+		return
+
+	pending: list[int] = [b0]
+	h_anchor: torch.Tensor = h_out[:, -1:]  # hidden state right before pending[-1]
+	byte_buf = torch.empty((1, 1), dtype=torch.long, device=device)
+
+	while len(generated) < max_new:
+		rem = max_new - len(generated)
+		room = max_len - cache.byte_pos - len(pending)
+
+		if room <= 0:
+			# Match exact standard-AR wraparound at max_seq_len.
+			if cache.byte_pos < max_len:
+				take = max_len - cache.byte_pos
+				if take < len(pending):
+					commit = torch.tensor([pending[:take]], dtype=torch.long, device=device)
+					model.forward_cached(commit, cache)
+				else:
+					commit = torch.tensor([pending], dtype=torch.long, device=device)
+					logits, h_out = model.forward_cached(commit, cache, return_hidden=True)
+					if stats is not None:
+						stats["forward_calls"] += 1
+					b_next = int(sample_byte(
+						logits[:, -1].float(), temperature=temperature, top_k=top_k, top_p=top_p,
+						min_p=min_p, repetition_penalty=repetition_penalty, history=generated,
+					).item())
+					if stop_byte is not None and b_next == stop_byte:
+						return
+					generated.append(b_next)
+					history.append(b_next)
+					if stats is not None:
+						stats["generated_bytes"] = len(generated)
+					yield b_next
+					if len(generated) >= max_new:
+						return
+			cache.reset()
+			win = torch.tensor([history[-keep:]], dtype=torch.long, device=device)
+			logits, h_out = model.forward_cached(win, cache, return_hidden=True)
+			if stats is not None:
+				stats["forward_calls"] += 1
+			b_next = int(sample_byte(
+				logits[:, -1].float(), temperature=temperature, top_k=top_k, top_p=top_p,
+				min_p=min_p, repetition_penalty=repetition_penalty, history=generated,
+			).item())
+			if stop_byte is not None and b_next == stop_byte:
+				return
+			generated.append(b_next)
+			history.append(b_next)
+			if stats is not None:
+				stats["generated_bytes"] = len(generated)
+			yield b_next
+			if len(generated) >= max_new:
+				return
+			pending = [b_next]
+			h_anchor = h_out[:, -1:]
+			continue
+
+		K = min(mtp_steps, rem, room)
+
+		# 1. Draft K candidate bytes with ultra-light MTP head (zero attention).
+		draft_bytes: list[int] = []
+		draft_probs: list[torch.Tensor | None] = []
+		h_cur = h_anchor
+		cond_b = pending[-1]
+		sim_hist = list(generated) if repetition_penalty > 1.0 else None
+
+		for k in range(K):
+			byte_buf[0, 0] = cond_b
+			d_logits, h_cur = model.draft_mtp_step(h_cur, byte_buf, k)
+			if temperature <= 0:
+				if repetition_penalty > 1.0 and sim_hist:
+					d_logits = _apply_ngram_repetition_penalty(d_logits, sim_hist, repetition_penalty)
+				d_b = int(d_logits.argmax(-1).item())
+				q_k = None
+			else:
+				q_k = _filtered_probs(
+					d_logits, temperature=temperature, top_k=top_k, top_p=top_p,
+					min_p=min_p, repetition_penalty=repetition_penalty, history=sim_hist,
+				)
+				d_b = int(torch.multinomial(q_k, 1).item())
+			draft_bytes.append(d_b)
+			draft_probs.append(q_k)
+			if sim_hist is not None:
+				sim_hist.append(d_b)
+			cond_b = d_b
+
+		# 2. Verify all K drafts in ONE parallel forward_cached call.
+		snap = cache.snapshot()
+		P = len(pending)
+		inp = torch.tensor([pending + draft_bytes], dtype=torch.long, device=device)
+		v_logits, v_hidden = model.forward_cached(inp, cache, return_hidden=True)
+		if stats is not None:
+			stats["forward_calls"] += 1
+			stats["total_drafts"] += K
+
+		# 3. Exact lossless verification (greedy or Leviathan rejection sampling).
+		rejected = False
+		for j in range(K):
+			t_logits = v_logits[:, P - 1 + j].float()
+			d_b = draft_bytes[j]
+			if temperature <= 0:
+				if repetition_penalty > 1.0 and generated:
+					t_logits = _apply_ngram_repetition_penalty(t_logits, generated, repetition_penalty)
+				t_b = int(t_logits.argmax(-1).item())
+				ok = (d_b == t_b)
+				corr_b = t_b
+			else:
+				p_j = _filtered_probs(
+					t_logits, temperature=temperature, top_k=top_k, top_p=top_p,
+					min_p=min_p, repetition_penalty=repetition_penalty, history=generated,
+				)
+				q_j = draft_probs[j]
+				ratio = p_j[0, d_b] / q_j[0, d_b].clamp_min(1e-12)
+				ok = bool((torch.rand((), device=device) < ratio.clamp_max(1.0)).item())
+				if not ok:
+					res = (p_j - q_j).clamp_min(0.0)
+					res_sum = res.sum()
+					dist = (res / res_sum) if res_sum.item() > 1e-12 else p_j
+					corr_b = int(torch.multinomial(dist, 1).item())
+
+			if ok:
+				if stats is not None:
+					stats["accepted_drafts"] += 1
+				if stop_byte is not None and d_b == stop_byte:
+					return
+				generated.append(d_b)
+				history.append(d_b)
+				if stats is not None:
+					stats["generated_bytes"] = len(generated)
+				yield d_b
+				if len(generated) >= max_new:
+					return
+			else:
+				rejected = True
+				cache.restore(snap)
+				if stop_byte is not None and corr_b == stop_byte:
+					return
+				generated.append(corr_b)
+				history.append(corr_b)
+				if stats is not None:
+					stats["generated_bytes"] = len(generated)
+				yield corr_b
+				if len(generated) >= max_new:
+					return
+				h_anchor = v_hidden[:, P - 1 + j : P + j]
+				pending = pending + draft_bytes[:j] + [corr_b]
+				# Keep deferred uncommitted prefix bounded so verify chunk stays small.
+				if len(pending) >= 16:
+					commit_t = torch.tensor([pending[:-1]], dtype=torch.long, device=device)
+					model.forward_cached(commit_t, cache)
+					pending = [pending[-1]]
+				break
+
+		if not rejected:
+			# All K drafts accepted! Cache is already committed through pending + draft_bytes.
+			b_bonus = int(sample_byte(
+				v_logits[:, -1].float(), temperature=temperature, top_k=top_k, top_p=top_p,
+				min_p=min_p, repetition_penalty=repetition_penalty, history=generated,
+			).item())
+			if stop_byte is not None and b_bonus == stop_byte:
+				return
+			generated.append(b_bonus)
+			history.append(b_bonus)
+			if stats is not None:
+				stats["generated_bytes"] = len(generated)
+			yield b_bonus
+			if len(generated) >= max_new:
+				return
+			h_anchor = v_hidden[:, -1:]
+			pending = [b_bonus]
 
 
 @torch.no_grad()
@@ -117,6 +358,8 @@ def stream_generate_bytes(
 	device: str = "cpu",
 	stop_byte: int | None = 0,
 	use_cache: bool = True,
+	speculative: bool = True,
+	stats: dict | None = None,
 ) -> Iterator[int]:
 	"""Yield generated byte values (0..255) one by one."""
 	if max_new <= 0:
@@ -126,8 +369,16 @@ def stream_generate_bytes(
 	model.eval()
 	try:
 		init_bytes = list(prompt) or [0]
-		generated: list[int] = []
+		if use_cache and speculative and _has_mtp(model):
+			yield from _stream_generate_speculative(
+				model, init_bytes, max_new=max_new, temperature=temperature,
+				top_k=top_k, top_p=top_p, min_p=min_p,
+				repetition_penalty=repetition_penalty, device=device,
+				stop_byte=stop_byte, stats=stats,
+			)
+			return
 
+		generated: list[int] = []
 		if not use_cache:
 			ctx = torch.tensor([init_bytes], dtype=torch.long, device=device)
 			for _ in range(max_new):
@@ -202,6 +453,8 @@ def generate(
 	top_p: float = 1.0,
 	min_p: float = 0.0,
 	repetition_penalty: float = 1.0,
+	speculative: bool = True,
+	stats: dict | None = None,
 ) -> bytes:
 	return bytes(
 		stream_generate_bytes(
@@ -209,6 +462,7 @@ def generate(
 			top_k=top_k, top_p=top_p, min_p=min_p,
 			repetition_penalty=repetition_penalty, device=device,
 			stop_byte=stop_byte, use_cache=use_cache,
+			speculative=speculative, stats=stats,
 		)
 	)
 
@@ -230,16 +484,25 @@ if __name__ == "__main__":
 	ap.add_argument("--min_p", type=float, default=0.0)
 	ap.add_argument("--rep_penalty", type=float, default=1.0)
 	ap.add_argument("--no-cache", action="store_true")
+	ap.add_argument("--no-spec", action="store_true")
 	a = ap.parse_args()
 	dev = "cuda" if torch.cuda.is_available() else "cpu"
 	m = build_model(load_config(a.config).model).to(dev)
 	load_model(m, a.checkpoint)
+	stats: dict = {}
 	t0 = time.perf_counter()
-	txt = generate(
-		m, a.prompt.encode(), a.max_new, a.temperature,
-		device=dev, use_cache=not a.no_cache,
-		top_p=a.top_p, min_p=a.min_p, repetition_penalty=a.rep_penalty,
-	)
+	with torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=(dev == "cuda")):
+		txt = generate(
+			m, a.prompt.encode(), a.max_new, a.temperature,
+			device=dev, use_cache=not a.no_cache, speculative=not a.no_spec,
+			top_p=a.top_p, min_p=a.min_p, repetition_penalty=a.rep_penalty,
+			stats=stats,
+		)
 	dt = time.perf_counter() - t0
 	print(a.prompt + txt.decode("utf-8", errors="replace"))
-	print(f"\n[{len(txt)} bytes in {dt:.3f}s = {len(txt) / max(dt, 1e-9):.1f} B/s]")
+	extra = ""
+	if stats.get("forward_calls"):
+		bps = stats["generated_bytes"] / max(stats["forward_calls"], 1)
+		acc = 100.0 * stats["accepted_drafts"] / max(stats["total_drafts"], 1)
+		extra = f" | MTP spec: {bps:.2f} B/step, draft_acc={acc:.1f}%"
+	print(f"\n[{len(txt)} bytes in {dt:.3f}s = {len(txt) / max(dt, 1e-9):.1f} B/s{extra}]")

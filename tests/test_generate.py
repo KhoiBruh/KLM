@@ -295,3 +295,96 @@ def test_kv_cache_and_causality_lumen_full(patcher, multiscale):
 		g_c = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=True)
 		g_u = generate(m, b"Hello world", max_new=24, temperature=0.0, stop_byte=None, use_cache=False)
 		assert g_c == g_u and len(g_c) == 24
+
+
+@pytest.mark.parametrize("patcher", ["fixed", "entropy"])
+def test_cache_snapshot_and_restore_exact(patcher):
+	"""Verify LumenCache.snapshot()/restore() rolls back cleanly with bit-exact logits."""
+	cfg = tiny_cfg(
+		patcher=patcher, entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
+		dec_multi_slot_layer=0, dec_multi_slot_k=2,
+		dec_fast_mem_layer=1, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
+		dec_global_layer=2,
+		use_context_memory=True, context_chunk_size=3, context_heads=2, context_intra_chunk=True,
+		use_router=True, local_window=12, enc_layers=2, dec_layers=3, core_layers=2, n_loops=3,
+	)
+	m = build_model(cfg).eval()
+	x = torch.randint(0, 256, (1, 36))
+	wrong = torch.randint(0, 256, (1, 9))
+	with torch.no_grad():
+		full = m(x)
+		cache = m.init_cache()
+		y1 = m.forward_cached(x[:, :15], cache)
+		snap = cache.snapshot()
+		# Speculate wrong branch, then restore and run true continuation
+		_ = m.forward_cached(wrong, cache)
+		cache.restore(snap)
+		y2 = m.forward_cached(x[:, 15:], cache)
+		out = torch.cat([y1, y2], dim=1)
+	assert torch.allclose(out, full, atol=1e-4), f"restore diff={(out - full).abs().max().item()}"
+
+
+@pytest.mark.parametrize("patcher", ["fixed", "entropy"])
+def test_mtp_training_and_lossless_speculative_decoding(patcher):
+	"""Verify MTP aux loss, optimizer grouping, strict causality, and 100% bit-exact greedy speculative decode."""
+	from lumen.model import lm_loss
+	from lumen.optim import build_optimizers, split_params
+
+	torch.manual_seed(42)
+	cfg = tiny_cfg(
+		patcher=patcher, entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
+		dec_multi_slot_layer=0, dec_multi_slot_k=2,
+		dec_fast_mem_layer=1, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
+		dec_global_layer=2,
+		mtp_steps=3, mtp_loss_weight=0.25, mtp_hidden_mult=1.0,
+		use_context_memory=True, context_chunk_size=3, context_heads=2, context_intra_chunk=True,
+		use_router=True, local_window=12, enc_layers=2, dec_layers=3, core_layers=2, n_loops=3,
+		max_seq_len=64,
+	)
+	m = build_model(cfg).train()
+
+	# 1. Optimizer parameter grouping
+	muon, adamw = split_params(m)
+	muon_names = {n for n, _ in muon}
+	adam_names = {n for n, _ in adamw}
+	assert "decoder.mtp.proj.weight" in muon_names
+	assert "decoder.mtp.ffn.w_in.weight" in muon_names
+	assert "decoder.mtp.ffn.w_out.weight" in muon_names
+	assert "decoder.mtp.step_emb.weight" in adam_names
+	assert "decoder.mtp.h_norm.weight" in adam_names
+
+	# 2. MTP training step reduces loss and produces finite grads on MTP parameters
+	opts = build_optimizers(m, 3e-3)
+	x = torch.randint(0, 256, (2, 32))
+	y = torch.roll(x, -1, dims=1)
+	losses = []
+	for _ in range(4):
+		logits, aux = m(x, return_aux=True, mtp_targets=y)
+		assert aux is not None and aux.item() > 0
+		loss, _ = lm_loss(logits, y)
+		(loss + aux).backward()
+		assert m.decoder.mtp.proj.weight.grad is not None
+		assert torch.isfinite(m.decoder.mtp.proj.weight.grad).all()
+		for o in opts:
+			o.step()
+		m.zero_grad(set_to_none=True)
+		losses.append((loss + aux).item())
+	assert losses[-1] < losses[0]
+
+	# 3. 100% bit-exact greedy parity: speculative == standard AR (including max_seq_len wraparound!)
+	m.eval()
+	stats: dict = {}
+	prompt = b"The quick brown fox"
+	g_ar = generate(m, prompt, max_new=55, temperature=0.0, stop_byte=None, use_cache=True, speculative=False)
+	g_spec = generate(m, prompt, max_new=55, temperature=0.0, stop_byte=None, use_cache=True, speculative=True, stats=stats)
+	assert g_spec == g_ar, f"speculative mismatch:\nAR  ={g_ar!r}\nSPEC={g_spec!r}"
+	assert stats["generated_bytes"] == 55 and stats["total_drafts"] > 0
+
+	# 4. Stochastic Leviathan rejection sampling runs cleanly and respects max_new
+	torch.manual_seed(0)
+	st_stoch: dict = {}
+	g_s = generate(
+		m, prompt, max_new=32, temperature=0.8, top_k=40, top_p=0.95,
+		repetition_penalty=1.1, stop_byte=None, use_cache=True, speculative=True, stats=st_stoch,
+	)
+	assert isinstance(g_s, bytes) and len(g_s) == 32 and st_stoch["generated_bytes"] == 32

@@ -551,10 +551,30 @@ def eval_speed_vram_suite(model, device: str, amp_ctx, quick: bool = False) -> d
 
 		t0 = time.perf_counter()
 		with amp_ctx():
-			_ = generate(model, prompt, max_new=dec_steps, temperature=0.0, stop_byte=None, device=device, use_cache=True)
+			_ = generate(
+				model, prompt, max_new=dec_steps, temperature=0.0, stop_byte=None,
+				device=device, use_cache=True, speculative=False
+			)
 		if is_cuda:
 			torch.cuda.synchronize()
 		dt_c = time.perf_counter() - t0
+
+		# MTP self-speculative decode (when mtp_steps > 0)
+		if getattr(model.cfg, "mtp_steps", 0) > 0:
+			spec_stats: dict = {}
+			t0 = time.perf_counter()
+			with amp_ctx():
+				_ = generate(
+					model, prompt, max_new=dec_steps, temperature=0.0, stop_byte=None,
+					device=device, use_cache=True, speculative=True, stats=spec_stats
+				)
+			if is_cuda:
+				torch.cuda.synchronize()
+			dt_s = time.perf_counter() - t0
+			out["decode"]["b1_spec_B_s"] = dec_steps / max(dt_s, 1e-9)
+			out["decode"]["b1_spec_bytes_per_step"] = spec_stats.get("generated_bytes", 0) / max(spec_stats.get("forward_calls", 1), 1)
+			out["decode"]["b1_spec_draft_acc"] = spec_stats.get("accepted_drafts", 0) / max(spec_stats.get("total_drafts", 1), 1)
+			out["decode"]["b1_spec_speedup_vs_ar"] = out["decode"]["b1_spec_B_s"] / max(dec_steps / max(dt_c, 1e-9), 1e-9)
 
 		uncached_steps = min(dec_steps, 40 if quick else 80)
 		t0 = time.perf_counter()
@@ -689,19 +709,34 @@ def _render_markdown(all_res: list[dict]) -> str:
 			)
 
 	# 5. Speed & VRAM
+	has_spec = any("b1_spec_B_s" in r["speed"]["decode"] for r in all_res)
 	lines.append("\n## 5. Speed & VRAM Scaling (Prefill & KV-Cache Decode)\n")
-	lines.append("| Model | Prefill 512 (kB/s / MB) | Prefill 2048 (kB/s / MB) | Prefill 4096 (kB/s / MB) | Decode B=1 Cached | Uncached | Speedup | Decode B=16 |")
-	lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+	if has_spec:
+		lines.append("| Model | Prefill 512 (kB/s / MB) | Prefill 2048 (kB/s / MB) | Prefill 4096 (kB/s / MB) | Decode B=1 Cached | MTP Spec (B/step / Acc) | Uncached | Speedup | Decode B=16 |")
+		lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+	else:
+		lines.append("| Model | Prefill 512 (kB/s / MB) | Prefill 2048 (kB/s / MB) | Prefill 4096 (kB/s / MB) | Decode B=1 Cached | Uncached | Speedup | Decode B=16 |")
+		lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 	for r in all_res:
 		pf = r["speed"]["prefill"]
 		dc = r["speed"]["decode"]
 		def _pf(k):
 			return f"{pf[k]['kB_s']:.1f} / {pf[k]['peak_vram_mb']:.0f}" if k in pf else "—"
 		b16 = f"{dc['b16_cached_B_s']:.0f} B/s" if dc["b16_cached_B_s"] is not None else "N/A (B=1)"
-		lines.append(
-			f"| **{r['name']}** | {_pf('512')} | {_pf('2048')} | {_pf('4096')} "
-			f"| {dc['b1_cached_B_s']:.1f} B/s | {dc['b1_uncached_B_s']:.1f} B/s | {dc['b1_speedup']:.2f}× | {b16} |"
-		)
+		if has_spec:
+			if "b1_spec_B_s" in dc:
+				spec_cell = f"{dc['b1_spec_B_s']:.1f} B/s ({dc['b1_spec_bytes_per_step']:.2f} / {dc['b1_spec_draft_acc'] * 100:.1f}%)"
+			else:
+				spec_cell = "—"
+			lines.append(
+				f"| **{r['name']}** | {_pf('512')} | {_pf('2048')} | {_pf('4096')} "
+				f"| {dc['b1_cached_B_s']:.1f} B/s | {spec_cell} | {dc['b1_uncached_B_s']:.1f} B/s | {dc['b1_speedup']:.2f}× | {b16} |"
+			)
+		else:
+			lines.append(
+				f"| **{r['name']}** | {_pf('512')} | {_pf('2048')} | {_pf('4096')} "
+				f"| {dc['b1_cached_B_s']:.1f} B/s | {dc['b1_uncached_B_s']:.1f} B/s | {dc['b1_speedup']:.2f}× | {b16} |"
+			)
 
 	# 6. Time-to-BPB comparison (if multiple train logs exist)
 	logs = [(r["name"], r["train_log"]) for r in all_res if r.get("train_log") and r["train_log"].get("val_curve")]

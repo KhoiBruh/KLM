@@ -533,21 +533,27 @@ class FastWeightCrossRead(nn.Module):
 		out = self.w_o(y.transpose(1, 2).reshape(B, T, D))
 		return self.gated(h, out)
 
+	def _write_one(self, cn_i: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+		B = cn_i.shape[0]
+		k = F.normalize(self.w_k(cn_i).view(B, 1, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+		v = F.rms_norm(self.w_v(cn_i).view(B, 1, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
+		alpha_logits = 8.0 * torch.tanh(self.decay_proj(cn_i).float() / 8.0)
+		beta_logits = 4.0 * torch.tanh(self.strength_proj(cn_i).float() / 4.0)
+		alpha = torch.exp(self._compute_log_alpha(alpha_logits)).transpose(1, 2).unsqueeze(-1)
+		beta = torch.sigmoid(beta_logits).transpose(1, 2).unsqueeze(-1)
+		s0 = state * alpha
+		u = beta * (v - torch.matmul(k, s0))
+		return s0 + torch.matmul(k.transpose(-1, -2), u)
+
 	def write_steps(self, concepts: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
 		"""Advance state [B, H, Dh, Dh] by writing concepts [B, K, ctx_dim]."""
 		B, K, _ = concepts.shape
 		state = state.float()
-		if K == 1:
+		if K <= 4:
 			cn = self.norm_c(concepts)
-			k = F.normalize(self.w_k(cn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
-			v = F.rms_norm(self.w_v(cn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
-			alpha_logits = 8.0 * torch.tanh(self.decay_proj(cn).float() / 8.0)
-			beta_logits = 4.0 * torch.tanh(self.strength_proj(cn).float() / 4.0)
-			alpha = torch.exp(self._compute_log_alpha(alpha_logits)).transpose(1, 2).unsqueeze(-1)
-			beta = torch.sigmoid(beta_logits).transpose(1, 2).unsqueeze(-1)
-			s0 = state * alpha
-			u = beta * (v - torch.matmul(k, s0))
-			return s0 + torch.matmul(k.transpose(-1, -2), u)
+			for i in range(K):
+				state = self._write_one(cn[:, i : i + 1], state)
+			return state
 		_, _, _, _, final_state, _ = self._prepare_chunks(concepts, state)
 		return final_state
 
@@ -559,14 +565,40 @@ class FastWeightCrossRead(nn.Module):
 		return self.gated(h, self.w_o(y))
 
 	def forward_cached_chunk(
-		self, h: torch.Tensor, prev_state: torch.Tensor, new_concepts: torch.Tensor, rel_avail: torch.Tensor
+		self, h: torch.Tensor, prev_state: torch.Tensor, new_concepts: torch.Tensor,
+		rel_avail: torch.Tensor, next_state: torch.Tensor | None = None
 	) -> torch.Tensor:
 		"""Exact chunked prefill read when K>=1 concepts completed inside this byte chunk.
 
 		rel_avail[t] == 0 -> reads prev_state; rel_avail[t] == k >= 1 -> reads state after new_concepts[:, :k].
 		"""
 		B, L, D = h.shape
+		K = new_concepts.shape[1]
 		q = F.normalize(self.w_q(self.norm_q(h)).view(B, L, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+		if K == 1 and next_state is not None:
+			y_prev = torch.matmul(q, prev_state.float())
+			y_next = torch.matmul(q, next_state.float())
+			is_prev = (rel_avail == 0)
+			mask_prev = is_prev[None, None, :, None] if is_prev.ndim == 1 else is_prev[:, None, :, None]
+			y = torch.where(mask_prev, y_prev, y_next).to(h.dtype)
+			return self.gated(h, self.w_o(y.transpose(1, 2).reshape(B, L, D)))
+		if K <= 4:
+			st = prev_state.float()
+			states = [st]
+			cn = self.norm_c(new_concepts)
+			for i in range(K):
+				st = self._write_one(cn[:, i : i + 1], st)
+				states.append(st)
+			# states_all: [B, K+1, H, Dh, Dh]; compute all K+1 matmuls in one batched op then select by rel_avail.
+			s_all = torch.stack(states, dim=1)  # [B, K+1, H, Dh, Dh]
+			y_all = torch.einsum("bhld,bkhde->bkhle", q, s_all)  # [B, K+1, H, L, Dh]
+			if rel_avail.ndim == 1:
+				idx = rel_avail.view(1, 1, 1, L, 1).expand(B, 1, self.h, L, self.dh)
+			else:
+				idx = rel_avail.view(B, 1, 1, L, 1).expand(B, 1, self.h, L, self.dh)
+			y = torch.gather(y_all, 1, idx).squeeze(1).to(h.dtype)
+			return self.gated(h, self.w_o(y.transpose(1, 2).reshape(B, L, D)))
+
 		s_prev, k_chunks, u_eff, g, _, Lc = self._prepare_chunks(new_concepts, prev_state)
 		a_pos = (rel_avail - 1).clamp(min=0)
 		y_pos = self._read_from_chunks(q, s_prev, k_chunks, u_eff, g, a_pos, Lc, h.dtype)

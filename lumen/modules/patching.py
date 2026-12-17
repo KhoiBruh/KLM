@@ -252,6 +252,25 @@ class EntropyPatcherCache:
 		self.prev_H = None
 		self.pending_H = None
 
+	def snapshot(self) -> tuple:
+		return (
+			self.ent_cache.snapshot(),
+			self.byte_pos,
+			self.last_trig,
+			self.last_pid,
+			self.prev_H,
+			self.pending_H,
+		)
+
+	def restore(self, snap: tuple) -> None:
+		ent_snap, byte_pos, last_trig, last_pid, prev_H, pending_H = snap
+		self.ent_cache.restore(ent_snap)
+		self.byte_pos = byte_pos
+		self.last_trig = last_trig
+		self.last_pid = last_pid
+		self.prev_H = prev_H
+		self.pending_H = pending_H
+
 
 def build_patcher(cfg):
 	if cfg.patcher == "fixed":

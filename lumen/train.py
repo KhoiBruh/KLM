@@ -316,11 +316,13 @@ def main():
 	if not append_log:
 		log.writerow(["step", "bytes", "flops", "train_bpb", "val_bpb", "lr_mult", "sec"])
 
+	use_mtp = mc.model_type == "lumen" and mc.mtp_steps > 0 and mc.mtp_loss_weight > 0.0 and tc.train_mode != "knowledge_fill"
 	need_aux = (
 		mc.model_type == "lumen"
 		and (
 			(mc.use_router and not mc.bypass_router)
 			or (mc.use_static_memory and not mc.bypass_pkm and mc.pkm_balance_weight > 0.0)
+			or use_mtp
 		)
 	)
 	bytes_per_step = tc.batch_size * tc.grad_accum * tc.seq_len
@@ -433,7 +435,10 @@ def main():
 			x, y, mask = _unpack_batch(train_s.batch(device))
 			with amp_ctx():
 				if need_aux:
-					logits, aux = fwd(x, return_aux=True)
+					if use_mtp:
+						logits, aux = fwd(x, return_aux=True, mtp_targets=y, mtp_loss_mask=mask)
+					else:
+						logits, aux = fwd(x, return_aux=True)
 					loss, ce = lm_loss(logits, y, tc.z_loss, loss_mask=mask)
 					if aux is not None:
 						loss = loss + aux

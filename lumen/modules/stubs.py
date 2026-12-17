@@ -195,23 +195,24 @@ class ContextMemory(nn.Module):
 		B, C, D = z.shape
 		state = self.init_state(B, z.device) if init_state is None else init_state.float()
 
-		if C == 1:
-			q = self.w_q(z).view(B, 1, self.h, self.dh).transpose(1, 2).float()
-			q = F.normalize(q, p=2, dim=-1, eps=1e-6)
-			y = torch.matmul(q, state)  # [B, H, 1, dh]
-			out = self.gated(z, self.w_o(y.transpose(1, 2).reshape(B, 1, D).to(z.dtype)))
-
+		if C <= 4 and not self.training:
+			q_all = F.normalize(self.w_q(z).view(B, C, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
 			hn = self.write_norm(z)
-			k = F.normalize(self.w_k(hn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
-			v = F.rms_norm(self.w_v(hn).view(B, 1, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
-			alpha_logits = 8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0)
-			beta_logits = 4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)
-			alpha = torch.exp(F.logsigmoid(alpha_logits)).transpose(1, 2).unsqueeze(-1)  # [B, H, 1, 1]
-			beta = torch.sigmoid(beta_logits).transpose(1, 2).unsqueeze(-1)  # [B, H, 1, 1]
-			s0 = state * alpha
-			u = beta * (v - torch.matmul(k, s0))
-			s_new = s0 + torch.matmul(k.transpose(-1, -2), u)
-			return out, s_new
+			k_all = F.normalize(self.w_k(hn).view(B, C, self.h, self.dh).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
+			v_all = F.rms_norm(self.w_v(hn).view(B, C, self.h, self.dh).transpose(1, 2).float(), (self.dh,), eps=1e-6)
+			alpha_all = torch.exp(F.logsigmoid(8.0 * torch.tanh(self.decay_proj(hn).float() / 8.0))).transpose(1, 2).unsqueeze(-1)
+			beta_all = torch.sigmoid(4.0 * torch.tanh(self.strength_proj(hn).float() / 4.0)).transpose(1, 2).unsqueeze(-1)
+			ys = []
+			for i in range(C):
+				qi = q_all[:, :, i : i + 1, :]
+				ys.append(torch.matmul(qi, state))
+				s0 = state * alpha_all[:, :, i : i + 1, :]
+				ki = k_all[:, :, i : i + 1, :]
+				vi = v_all[:, :, i : i + 1, :]
+				u = beta_all[:, :, i : i + 1, :] * (vi - torch.matmul(ki, s0))
+				state = s0 + torch.matmul(ki.transpose(-1, -2), u)
+			y = ys[0] if C == 1 else torch.cat(ys, dim=2)
+			return self.gated(z, self.w_o(y.transpose(1, 2).reshape(B, C, D).to(z.dtype))), state
 
 		Lc = self.chunk_size if C >= self.chunk_size else C
 		pad = (-C) % Lc

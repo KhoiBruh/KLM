@@ -29,6 +29,23 @@ class CoreCache:
 		self.ctx_state = None
 		self.ctx_buf = None
 
+	def snapshot(self) -> tuple:
+		return (
+			[[c.length for c in loop_kv] for loop_kv in self.kv],
+			self.concept_pos,
+			self.ctx_state.clone() if self.ctx_state is not None else None,
+			self.ctx_buf.clone() if self.ctx_buf is not None else None,
+		)
+
+	def restore(self, snap: tuple) -> None:
+		kv_lens, concept_pos, ctx_state, ctx_buf = snap
+		for loop_kv, lens in zip(self.kv, kv_lens):
+			for c, ln in zip(loop_kv, lens):
+				c.length = ln
+		self.concept_pos = concept_pos
+		self.ctx_state = ctx_state
+		self.ctx_buf = ctx_buf
+
 
 class LoopedCore(nn.Module):
 	def __init__(self, cfg):

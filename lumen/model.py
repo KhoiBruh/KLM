@@ -60,6 +60,42 @@ class LumenCache:
 		self.completed_patches = 0
 		self.patch_buf.clear()
 
+	def snapshot(self) -> tuple:
+		return (
+			[c.length for c in self.enc_kv],
+			[c.length for c in self.dec_self_kv],
+			self.core_cache.snapshot(),
+			self.ent_cache.snapshot() if self.ent_cache is not None else None,
+			self.cur_slot_kv,
+			self.fast_mem_state.clone() if self.fast_mem_state is not None else None,
+			self.n_concepts,
+			self.bos_initialized,
+			self.byte_pos,
+			self.completed_patches,
+			list(self.patch_buf),
+		)
+
+	def restore(self, snap: tuple) -> None:
+		(
+			enc_lens, dec_lens, core_snap, ent_snap,
+			cur_slot_kv, fast_mem_state, n_concepts,
+			bos_initialized, byte_pos, completed_patches, patch_buf
+		) = snap
+		for c, ln in zip(self.enc_kv, enc_lens):
+			c.length = ln
+		for c, ln in zip(self.dec_self_kv, dec_lens):
+			c.length = ln
+		self.core_cache.restore(core_snap)
+		if self.ent_cache is not None and ent_snap is not None:
+			self.ent_cache.restore(ent_snap)
+		self.cur_slot_kv = cur_slot_kv
+		self.fast_mem_state = fast_mem_state
+		self.n_concepts = n_concepts
+		self.bos_initialized = bos_initialized
+		self.byte_pos = byte_pos
+		self.completed_patches = completed_patches
+		self.patch_buf = list(patch_buf)
+
 
 class LumenModel(nn.Module):
 	def __init__(self, cfg: ModelConfig):
@@ -142,7 +178,11 @@ class LumenModel(nn.Module):
 
 		raise ValueError(f"Unknown freeze_policy {policy!r}")
 
-	def forward(self, x: torch.Tensor, return_aux: bool = False):
+	def forward(
+		self, x: torch.Tensor, return_aux: bool = False,
+		mtp_targets: torch.Tensor | None = None,
+		mtp_loss_mask: torch.Tensor | None = None
+	):
 		"""x [B,T] -> logits [B,T,256] (logits[:, t] predicts x[:, t+1])."""
 		patch_ids, avail = self.patcher.patch_ids_and_avail(x)
 		if self.kfill_no_grad_encoder and self.training:
@@ -152,11 +192,29 @@ class LumenModel(nn.Module):
 			h0 = h0.detach()
 		else:
 			h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
-		if return_aux:
+		want_mtp = mtp_targets is not None and self.decoder.mtp is not None
+		if return_aux or want_mtp:
 			h, aux = self.core(h0, return_aux=True)
+			if want_mtp:
+				logits, h_dec = self.decoder(h_bytes, h, avail, return_hidden=True)
+				mtp_ce = self.decoder.mtp.compute_loss(
+					h_dec, mtp_targets, self.encoder.embed,
+					self.decoder.norm, self.decoder.lm_head, loss_mask=mtp_loss_mask
+				)
+				mtp_term = self.cfg.mtp_loss_weight * mtp_ce
+				aux = mtp_term if aux is None else (aux + mtp_term)
+				return logits, aux
 			return self.decoder(h_bytes, h, avail), aux
 		h = self.core(h0)
 		return self.decoder(h_bytes, h, avail)
+
+	@torch.no_grad()
+	def draft_mtp_step(self, h_prev: torch.Tensor, byte_ids: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+		"""Advance lightweight MTP head 1 step: (h_prev [B, 1, D], byte_ids [B, 1]) -> (logits [B, 256], h_next [B, 1, D])."""
+		e = self.encoder.embed(byte_ids.long())
+		h_next = self.decoder.mtp.step(h_prev, e, k)
+		logits = self.decoder.lm_head(self.decoder.norm(h_next))[:, -1].float()
+		return logits, h_next
 
 	def init_cache(self) -> LumenCache:
 		return LumenCache(self)
@@ -200,7 +258,7 @@ class LumenModel(nn.Module):
 			return None
 		if L == 1 or new_concepts is None:
 			return ("state", cache.fast_mem_state)
-		return ("chunk", prev_fast_state, new_concepts, avail_t - prev_idx)
+		return ("chunk", prev_fast_state, new_concepts, avail_t - prev_idx, cache.fast_mem_state)
 
 	@staticmethod
 	def _resolve_slot_kv(
@@ -217,7 +275,9 @@ class LumenModel(nn.Module):
 		rel = avail_t - prev_idx
 		return ck[:, rel], cv[:, rel]
 
-	def _forward_cached_exact(self, x: torch.Tensor, h_bytes: torch.Tensor, cache: LumenCache) -> torch.Tensor:
+	def _forward_cached_exact(
+		self, x: torch.Tensor, h_bytes: torch.Tensor, cache: LumenCache, return_hidden: bool = False
+	):
 		"""Incremental forward for decoder_shift='exact' (zero boundary lag)."""
 		_, L = x.shape
 		pos = cache.byte_pos
@@ -338,16 +398,17 @@ class LumenModel(nn.Module):
 			c_lang = cache.concept_lang[:, avail_t]
 		slot_kv = self._resolve_slot_kv(prev_slot_kv, new_slots, prev_idx, avail_t, L, cache)
 		fast_mem_info = self._resolve_fast_mem(prev_fast_state, new_concepts, prev_idx, avail_t, L, cache)
-		logits = self.decoder.forward_cached(
+		out = self.decoder.forward_cached(
 			h_bytes, cache.dec_self_kv, pos,
-			c_lang=c_lang, slot_kv=slot_kv, fast_mem_info=fast_mem_info
+			c_lang=c_lang, slot_kv=slot_kv, fast_mem_info=fast_mem_info,
+			return_hidden=return_hidden
 		)
 
 		cache.byte_pos = pos + L
-		return logits
+		return out
 
-	def forward_cached(self, x: torch.Tensor, cache: LumenCache) -> torch.Tensor:
-		"""Incremental forward: x [B, L] -> logits [B, L, 256], updating cache in place."""
+	def forward_cached(self, x: torch.Tensor, cache: LumenCache, return_hidden: bool = False):
+		"""Incremental forward: x [B, L] -> logits [B, L, 256] (or (logits, h_dec)), updating cache in place."""
 		B, L = x.shape
 		pos = cache.byte_pos
 		h_bytes = self.encoder.forward_bytes_cached(x, cache.enc_kv, pos)
@@ -357,7 +418,7 @@ class LumenModel(nn.Module):
 			self._push_concepts_to_decoder(bos, cache)
 			cache.bos_initialized = True
 
-		return self._forward_cached_exact(x, h_bytes, cache)
+		return self._forward_cached_exact(x, h_bytes, cache, return_hidden=return_hidden)
 
 
 class BaselineCache:
@@ -372,6 +433,15 @@ class BaselineCache:
 		for c in self.kv:
 			c.reset()
 		self.byte_pos = 0
+
+	def snapshot(self) -> tuple:
+		return ([c.length for c in self.kv], self.byte_pos)
+
+	def restore(self, snap: tuple) -> None:
+		lens, byte_pos = snap
+		for c, ln in zip(self.kv, lens):
+			c.length = ln
+		self.byte_pos = byte_pos
 
 
 class BaselineModel(nn.Module):

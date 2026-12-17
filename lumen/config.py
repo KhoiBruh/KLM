@@ -33,6 +33,9 @@ class ModelConfig:
 	dec_fast_mem_chunk: int = 64  # concept chunk size for WY/UT parallelization (exact, invariant to chunk size)
 	dec_fast_mem_multiscale: bool = False  # True: pin half of heads to long-range decay floors (0.985..0.996/concept)
 	dec_global_layer: int = -1  # >=0: use full causal byte attention on this decoder layer (hybrid local:global, 0 extra params)
+	mtp_steps: int = 0  # >0: DeepSeek-V3 style sequential Multi-Byte Prediction steps (K extra bytes for lossless self-speculative decode)
+	mtp_loss_weight: float = 0.25  # auxiliary CE loss weight for MTP heads during training
+	mtp_hidden_mult: float = 1.0  # SwiGLU hidden multiplier inside lightweight MTP transition head
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
