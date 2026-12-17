@@ -26,10 +26,6 @@ class ModelConfig:
 	entropy_max_concepts: int = 0  # >0: fixed concept buffer C for single-graph torch.compile (0 = dynamic)
 	entropy_model_config: str = ""  # TOML path for frozen byte LM; "" = tiny built-in LM
 	entropy_model_ckpt: str = ""  # safetensors checkpoint for frozen byte LM
-	pooler: str = "attn"  # "attn" | "flatten" (fixed only) | "multihead" (multi-head + intra-patch pos emb)
-	decoder_mode: str = "cross"  # "cross" (global cross-attn) | "direct" (O(T) gated concept injection)
-	decoder_shift: str = "patch"  # "patch" (t//P) | "exact" ((t+1)//P or pid[t+1], zero boundary lag)
-	dec_rope_cross_layer: int = -1  # >=0: add 1 Concept-RoPE cross-attn layer after this decoder layer (direct mode)
 	dec_multi_slot_layer: int = -1  # >=0: add O(T) Multi-Slot Local Cross-Attn (K slots, 0 cross-KV) after this layer
 	dec_multi_slot_k: int = 4  # number of unpacked local slots per concept in MultiSlotLocalCross
 	dec_fast_mem_layer: int = -1  # >=0: add O(T), O(1)-state Gated DeltaNet FastWeightCrossRead after this layer
@@ -37,25 +33,24 @@ class ModelConfig:
 	dec_fast_mem_chunk: int = 64  # concept chunk size for WY/UT parallelization (exact, invariant to chunk size)
 	dec_fast_mem_multiscale: bool = False  # True: pin half of heads to long-range decay floors (0.985..0.996/concept)
 	use_qk_norm: bool = False
-	use_flex_attention: bool = False  # compiled sliding/patch masks via FlexAttention (SDPA fallback when eager)
+	use_flex_attention: bool = False  # compiled sliding masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
 
-	# Reasoning core
+	# Reasoning core (residual loop + monotonic MoR + post-core Sparse PKM + loop-0 ContextMemory)
 	d_core: int = 256
 	n_heads_core: int = 4
 	core_layers: int = 2  # layers in the shared block
 	n_loops: int = 4  # R (total allocated loop steps in step_emb)
 	active_loops: int = 0  # 0 = full n_loops; 1..n_loops = Loop Curriculum (fast early pretrain)
-	beta_init: float = 1.0
-	core_residual_loop: bool = False  # True: h = h + delta (preserves residual stream magnitude)
+	beta_init: float = 0.1
 	ffn_mult: float = 8 / 3
 
-	# Optional modules (stages 2-5)
+	# Optional modules
 	use_static_memory: bool = False
 	use_context_memory: bool = False
 	use_router: bool = False
 	memory_gate_init: float = 0.1
-	# Static memory (PKM, stage 2): per-head slots = pkm_subkeys^2, read topk by product-key search.
+	# Static memory (post-core Sparse PKM): per-head slots = pkm_subkeys^2, read topk by product-key search.
 	pkm_heads: int = 4
 	pkm_subkeys: int = 64
 	pkm_topk: int = 32
@@ -63,21 +58,17 @@ class ModelConfig:
 	pkm_sparse: bool = True  # single flattened EmbeddingBag(sparse=True) for O(touched) VRAM/updates
 	pkm_query_noise: float = 0.0  # training-only Gaussian jitter on PKM queries to boost slot coverage
 	pkm_balance_weight: float = 0.0  # auxiliary subkey load-balancing loss weight
-	pkm_read_loops: str = ""  # comma-separated loop indices (e.g. "2" or "1,3"); "" -> {n_loops // 2}
-	pkm_placement: str = "in_loop"  # "in_loop" | "post_core" (100% Core in no_grad during Knowledge-Fill!)
 	# Fast-pretrain stage bypasses (keep weights in checkpoint for strict=True transfer, skip compute)
 	bypass_pkm: bool = False
 	bypass_context_memory: bool = False
 	bypass_fast_mem: bool = False
 	bypass_router: bool = False
-	# Contextual memory (Fast Weights / Gated DeltaNet, stage 3)
+	# Contextual memory (Fast Weights / Gated DeltaNet, runs at loop 0)
 	context_chunk_size: int = 64
 	context_heads: int = 0  # 0 = use n_heads_core
-	context_all_loops: bool = True  # False: run ContextMemory at loop 0 only (faster, avoids 6x solve)
 	context_intra_chunk: bool = False  # True: exact per-concept Gated DeltaNet with intra-chunk causality (zero blind spot)
 	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
-	# MoR halting router (stage 4): per-concept dynamic loop depth
-	router_mode: str = "independent"  # "independent" | "monotonic" (loop 0 always runs, survival s^r=s^{r-1}*p^r)
+	# MoR halting router (monotonic survival: loop 0 always runs, survival s^r = s^{r-1} * p^r)
 	router_ponder_weight: float = 1e-3
 	router_balance_weight: float = 1e-2
 	router_target_depth: float = 0.0  # 0 = auto 0.75 * n_loops

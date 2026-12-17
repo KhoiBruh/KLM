@@ -69,8 +69,8 @@ def test_hard_exit_freezes_concepts():
 	with torch.no_grad():
 		m(x)
 	st = m.core.router.health_stats()
-	# Initial p ~ 0.73 < 0.99 => concepts exit immediately, mean_depth == 0.
-	assert st["mean_depth"] == 0.0
+	# Monotonic MoR: loop 0 always runs; initial p ~ 0.73 < 0.99 => concepts exit after loop 0, mean_depth == 1.0.
+	assert st["mean_depth"] == 1.0
 
 
 def test_router_grad_ckpt_and_optimizer_step():

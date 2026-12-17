@@ -1,4 +1,4 @@
-"""Looped latent reasoning core with input injection."""
+"""Residual looped latent reasoning core with loop-0 ContextMemory, monotonic MoR, and post-core Sparse PKM."""
 from __future__ import annotations
 
 import torch
@@ -10,7 +10,7 @@ from .stubs import ContextMemory, HaltingRouter, StaticMemory
 
 
 class CoreCache:
-	"""Incremental inference cache for LoopedCore (per-loop KV + ContextMemory states)."""
+	"""Incremental inference cache for LoopedCore (per-loop KV + loop-0 ContextMemory state)."""
 
 	def __init__(self, n_loops: int, n_layers: int, capacity: int):
 		self.kv: list[list[KVCache]] = [
@@ -18,16 +18,16 @@ class CoreCache:
 			for _ in range(n_loops)
 		]
 		self.concept_pos: int = 0
-		self.ctx_states: list[torch.Tensor | None] = [None] * n_loops
-		self.ctx_bufs: list[torch.Tensor | None] = [None] * n_loops
+		self.ctx_state: torch.Tensor | None = None
+		self.ctx_buf: torch.Tensor | None = None
 
 	def reset(self):
 		self.concept_pos = 0
 		for loop_kv in self.kv:
 			for c in loop_kv:
 				c.reset()
-		for r in range(len(self.ctx_states)):
-			self.ctx_states[r] = None
+		self.ctx_state = None
+		self.ctx_buf = None
 
 
 class LoopedCore(nn.Module):
@@ -37,11 +37,7 @@ class LoopedCore(nn.Module):
 		d = cfg.d_core
 		rope_max = cfg.max_seq_len + 1 if cfg.patcher == "entropy" else cfg.max_seq_len // cfg.patch_size + 1
 		self.rope_max = rope_max
-		rope = RotaryEmbedding(
-			d // cfg.n_heads_core,
-			rope_max,
-			cfg.rope_base
-		)
+		rope = RotaryEmbedding(d // cfg.n_heads_core, rope_max, cfg.rope_base)
 		self.layers = nn.ModuleList(
 			Block(d, cfg.n_heads_core, rope, cfg.ffn_mult, qk_norm=cfg.use_qk_norm)
 			for _ in range(cfg.core_layers)
@@ -56,21 +52,9 @@ class LoopedCore(nn.Module):
 		self.router = HaltingRouter(cfg) if cfg.use_router else None
 		self.active_loops = cfg.active_loops if getattr(cfg, "active_loops", 0) > 0 else cfg.n_loops
 		assert 1 <= self.active_loops <= cfg.n_loops, f"active_loops={self.active_loops} not in [1, {cfg.n_loops}]"
-		self.pkm_placement = getattr(cfg, "pkm_placement", "in_loop")
-		assert self.pkm_placement in ("in_loop", "post_core"), f"unknown pkm_placement {self.pkm_placement!r}"
 		self.bypass_pkm = bool(getattr(cfg, "bypass_pkm", False))
 		self.bypass_context_memory = bool(getattr(cfg, "bypass_context_memory", False))
 		self.bypass_router = bool(getattr(cfg, "bypass_router", False))
-		raw_pkm_loops = getattr(cfg, "pkm_read_loops", "").strip()
-		if raw_pkm_loops:
-			self.static_read_loops = {int(tok.strip()) for tok in raw_pkm_loops.split(",") if tok.strip()}
-			for idx in self.static_read_loops:
-				assert 0 <= idx < cfg.n_loops, f"pkm_read_loops index {idx} out of range [0, {cfg.n_loops})"
-		else:
-			self.static_read_loops = {cfg.n_loops // 2}
-		self.cm_loops = None if cfg.context_all_loops else {0}
-		self.residual_loop = cfg.core_residual_loop
-		self.monotonic_router = (cfg.router_mode == "monotonic")
 		self.core_window = cfg.core_window
 		self.grad_ckpt = False
 		self.kfill_no_grad_before = 0
@@ -80,87 +64,19 @@ class LoopedCore(nn.Module):
 			z = layer(z, mask=mask, is_causal=(mask is None))
 		return z
 
-	def _block_chunk(self, z, pos_offset: int, mask, *flat_kv):
-		n = len(self.layers)
-		out_kv = []
-		for i, layer in enumerate(self.layers):
-			kv = (flat_kv[2 * i], flat_kv[2 * i + 1]) if flat_kv else None
-			z, (k, v) = layer(
-				z, mask=mask, is_causal=(mask is None),
-				kv_cache=kv, pos_offset=pos_offset, return_kv=True
-			)
-			if self.core_window > 0 and k.shape[2] > self.core_window:
-				k = k[:, :, -self.core_window:]
-				v = v[:, :, -self.core_window:]
-			out_kv.extend((k, v))
-		return (z, *out_kv)
-
-	@torch.compiler.disable
-	def _forward_chunked(self, h0: torch.Tensor) -> torch.Tensor:
-		B, C, _ = h0.shape
-		Lc = self.context_memory.chunk_size
-		state = self.context_memory.init_state(B, h0.device, h0.dtype)
-		kv_caches: list[tuple[torch.Tensor, ...]] = [() for _ in range(self.cfg.n_loops)]
-		chunk_outs = []
-
-		for start in range(0, C, Lc):
-			end = min(start + Lc, C)
-			h0_c = h0[:, start:end]
-			h = h0_c
-			q_len = end - start
-
-			for r in range(self.cfg.n_loops):
-				z = self.in_norm(h + self.beta * h0_c + self.step_emb.weight[r])
-				if self.static_memory is not None and r in self.static_read_loops:
-					z = self.static_memory(z)
-				z = self.context_memory.read(z, state)
-
-				prev_kv = kv_caches[r]
-				prev_len = prev_kv[0].shape[2] if prev_kv else 0
-				kv_len = prev_len + q_len
-				kv_offset = start - prev_len
-				if prev_len == 0 and self.core_window == 0:
-					mask = None
-				else:
-					mask = chunk_causal_mask(q_len, kv_len, start, kv_offset, self.core_window, h0.device)
-
-				if self.grad_ckpt and self.training:
-					res = checkpoint(self._block_chunk, z, start, mask, *prev_kv, use_reentrant=False)
-				else:
-					res = self._block_chunk(z, start, mask, *prev_kv)
-				h, kv_caches[r] = res[0], res[1:]
-
-			chunk_outs.append(h)
-			if end < C:
-				state = self.context_memory.write(h, state)
-
-		return self.out_norm(torch.cat(chunk_outs, dim=1))
-
 	def _loop_step(
-		self, h, h0, step_e, mask, use_static: bool, use_ctx: bool, use_router: bool,
-		surv: torch.Tensor | None, is_first_mono: bool, want_pkm_aux: bool = False
+		self, h, h0, step_e, mask, use_ctx: bool, use_router: bool,
+		surv: torch.Tensor | None, is_first_loop: bool
 	):
 		z = self.in_norm(h + self.beta * h0 + step_e)
-		pkm_aux = None
-		if use_static:
-			if want_pkm_aux:
-				z, pkm_aux = self.static_memory(z, return_aux=True)
-			else:
-				z = self.static_memory(z)
 		if use_ctx:
 			z = self.context_memory(z)
 		h_blk = self._block(z, mask)
-		delta = (h_blk - z) if self.residual_loop else (h_blk - h)
+		delta = h_blk - z
 		if use_router:
-			if is_first_mono:
-				w = surv
-			else:
-				p = self.router(z)
-				w = (surv * p) if self.monotonic_router else p
-			h_out = h + w.unsqueeze(-1).to(h.dtype) * delta
-			return (h_out, w, pkm_aux) if want_pkm_aux else (h_out, w)
-		h_out = h + delta
-		return (h_out, pkm_aux) if want_pkm_aux else h_out
+			w = surv if is_first_loop else (surv * self.router(z))
+			return h + w.unsqueeze(-1).to(h.dtype) * delta, w
+		return h + delta
 
 	def forward(self, h0: torch.Tensor, return_aux: bool = False):
 		h = h0
@@ -173,7 +89,7 @@ class LoopedCore(nn.Module):
 		cm = None if self.bypass_context_memory else self.context_memory
 
 		ps = [] if rt is not None else None
-		pkm_aux_terms = []
+		pkm_aux = None
 		hard_exit = (rt is not None) and (not self.training) and (rt.threshold > 0.0)
 		active = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.bool) if hard_exit else None
 		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (rt is not None and not hard_exit) else None
@@ -182,17 +98,15 @@ class LoopedCore(nn.Module):
 		use_router = rt is not None
 
 		for r in range(self.active_loops):
-			use_static = sm is not None and self.pkm_placement == "in_loop" and r in self.static_read_loops
-			use_ctx = cm is not None and (self.cm_loops is None or r in self.cm_loops)
-			is_first_mono = self.monotonic_router and (r == 0)
+			use_ctx = cm is not None and (r == 0)
+			is_first = (r == 0)
 			step_e = self.step_emb.weight[r]
 			if r < no_grad_cut:
 				with torch.no_grad():
-					res = self._loop_step(h, h0, step_e, mask, use_static, use_ctx, use_router, surv, is_first_mono, False)
+					res = self._loop_step(h, h0, step_e, mask, use_ctx, use_router, surv, is_first)
 					if use_router:
 						h, w = res
-						if self.monotonic_router:
-							surv = w
+						surv = w
 						ps.append(w)
 					else:
 						h = res
@@ -205,59 +119,42 @@ class LoopedCore(nn.Module):
 
 			if hard_exit:
 				z = self.in_norm(h + self.beta * h0 + step_e)
-				if use_static:
-					z = sm(z)
 				if use_ctx:
 					z = cm(z)
-				if not is_first_mono:
+				if not is_first:
 					p = rt(z)
 					active = active & (p >= rt.threshold)
 				ps.append(active.float())
 				h_blk = self._block(z, mask)
-				delta = (h_blk - z) if self.residual_loop else (h_blk - h)
+				delta = h_blk - z
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
 			else:
-				step_pkm_aux = want_pkm_aux and use_static
 				if self.grad_ckpt and self.training:
 					res = checkpoint(
-						self._loop_step, h, h0, step_e, mask, use_static, use_ctx, use_router, surv, is_first_mono, step_pkm_aux,
+						self._loop_step, h, h0, step_e, mask, use_ctx, use_router, surv, is_first,
 						use_reentrant=False
 					)
 				else:
-					res = self._loop_step(h, h0, step_e, mask, use_static, use_ctx, use_router, surv, is_first_mono, step_pkm_aux)
+					res = self._loop_step(h, h0, step_e, mask, use_ctx, use_router, surv, is_first)
 				if use_router:
-					if step_pkm_aux:
-						h, w, pa = res
-						if pa is not None:
-							pkm_aux_terms.append(pa)
-					else:
-						h, w = res
-					if self.monotonic_router:
-						surv = w
+					h, w = res
+					surv = w
 					ps.append(w)
 				else:
-					if step_pkm_aux:
-						h, pa = res
-						if pa is not None:
-							pkm_aux_terms.append(pa)
-					else:
-						h = res
+					h = res
 
-		if sm is not None and self.pkm_placement == "post_core":
+		if sm is not None:
 			if no_grad_cut >= self.active_loops:
 				h = h.detach()
 			if want_pkm_aux:
-				h, pa = sm(h, return_aux=True)
-				if pa is not None:
-					pkm_aux_terms.append(pa)
+				h, pkm_aux = sm(h, return_aux=True)
 			else:
 				h = sm(h)
 
 		out = self.out_norm(h)
 		aux = rt.compute_aux_loss(ps) if (rt is not None and no_grad_cut < self.active_loops) else None
-		if pkm_aux_terms:
-			pkm_aux_total = sum(pkm_aux_terms) / len(pkm_aux_terms)
-			aux = pkm_aux_total if aux is None else (aux + pkm_aux_total)
+		if pkm_aux is not None:
+			aux = pkm_aux if aux is None else (aux + pkm_aux)
 		if return_aux:
 			return out, aux
 		return out
@@ -265,30 +162,30 @@ class LoopedCore(nn.Module):
 	def init_cache(self) -> CoreCache:
 		return CoreCache(self.cfg.n_loops, len(self.layers), self.rope_max)
 
-	def _context_memory_cached(self, z: torch.Tensor, r: int, cache: CoreCache) -> torch.Tensor:
+	def _context_memory_cached(self, z: torch.Tensor, cache: CoreCache) -> torch.Tensor:
 		cm = self.context_memory
 		B, K, D = z.shape
-		state = cache.ctx_states[r]
+		state = cache.ctx_state
 		if state is None or state.shape[0] != B or state.device != z.device:
 			state = cm.init_state(B, z.device)
-			cache.ctx_states[r] = state
+			cache.ctx_state = state
 		if cm.intra_chunk:
 			out, new_state = cm.forward_with_state(z, state)
-			cache.ctx_states[r] = new_state
+			cache.ctx_state = new_state
 			return out
 
 		Lc = cm.chunk_size
-		buf = cache.ctx_bufs[r]
+		buf = cache.ctx_buf
 		if buf is None or buf.shape[0] != B or buf.dtype != z.dtype or buf.device != z.device:
 			buf = torch.empty((B, Lc, D), device=z.device, dtype=z.dtype)
-			cache.ctx_bufs[r] = buf
+			cache.ctx_buf = buf
 
 		buf_len = cache.concept_pos % Lc
 		if K == 1:
 			out = cm.read(z, state)
 			buf[:, buf_len : buf_len + 1] = z
 			if buf_len + 1 == Lc:
-				cache.ctx_states[r] = cm.write(buf, state)
+				cache.ctx_state = cm.write(buf, state)
 			return out
 
 		outs = []
@@ -303,7 +200,7 @@ class LoopedCore(nn.Module):
 			if buf_len == Lc:
 				state = cm.write(buf, state)
 				buf_len = 0
-		cache.ctx_states[r] = state
+		cache.ctx_state = state
 		return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
 
 	def _block_cached(
@@ -333,35 +230,27 @@ class LoopedCore(nn.Module):
 		surv = torch.ones(h0.shape[:2], device=h0.device, dtype=torch.float32) if (rt is not None and not hard_exit) else None
 
 		for r in range(self.active_loops):
-			use_static = sm is not None and self.pkm_placement == "in_loop" and r in self.static_read_loops
-			use_ctx = cm is not None and (self.cm_loops is None or r in self.cm_loops)
-			is_first_mono = self.monotonic_router and (r == 0)
+			use_ctx = cm is not None and (r == 0)
+			is_first = (r == 0)
 			z = self.in_norm(h + self.beta * h0 + self.step_emb.weight[r])
-			if use_static:
-				z = sm(z)
 			if use_ctx:
-				z = self._context_memory_cached(z, r, cache)
+				z = self._context_memory_cached(z, cache)
 
 			h_blk = self._block_cached(z, cache.kv[r], pos, window, mask)
-			delta = (h_blk - z) if self.residual_loop else (h_blk - h)
+			delta = h_blk - z
 			if hard_exit:
-				if not is_first_mono:
+				if not is_first:
 					p = rt(z)
 					active = active & (p >= rt.threshold)
 				h = torch.where(active.unsqueeze(-1), h + delta, h)
 			elif rt is not None:
-				if is_first_mono:
-					w = surv
-				else:
-					p = rt(z)
-					w = (surv * p) if self.monotonic_router else p
-					if self.monotonic_router:
-						surv = w
+				w = surv if is_first else (surv * rt(z))
+				surv = w
 				h = h + w.unsqueeze(-1).to(h.dtype) * delta
 			else:
 				h = h + delta
 
-		if sm is not None and self.pkm_placement == "post_core":
+		if sm is not None:
 			h = sm(h)
 
 		cache.concept_pos = pos + K

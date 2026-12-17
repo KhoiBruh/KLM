@@ -200,7 +200,7 @@ class Attention(nn.Module):
 
 
 class Block(nn.Module):
-	"""Pre-norm transformer block with optional cross-attention."""
+	"""Pre-norm transformer block."""
 
 	def __init__(
 		self,
@@ -208,48 +208,23 @@ class Block(nn.Module):
 		n_heads: int,
 		rope=None,
 		ffn_mult: float = 8 / 3,
-		cross_dim: int | None = None,
 		qk_norm: bool = False
 	):
 		super().__init__()
 		self.norm1 = RMSNorm(dim)
 		self.attn = Attention(dim, n_heads, rope=rope, qk_norm=qk_norm)
-		self.cross = None
-		if cross_dim is not None:
-			self.norm_c = RMSNorm(dim)
-			self.cross = Attention(dim, n_heads, cross_dim, qk_norm=qk_norm)
-
 		self.norm2 = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, ffn_mult)
 
-	def forward(
-		self, x, mask=None, is_causal=False, ctx=None, ctx_mask=None, block_mask=None, ctx_block_mask=None,
-		kv_cache=None, pos_offset: int = 0, return_kv: bool = False
-	):
-		if return_kv:
-			attn_out, new_kv = self.attn(
-				self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask,
-				kv_cache=kv_cache, pos_offset=pos_offset, return_kv=True
-			)
-			x = x + attn_out
-		else:
-			x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
-		if self.cross is not None:
-			x = x + self.cross(self.norm_c(x), ctx=ctx, mask=ctx_mask, block_mask=ctx_block_mask)
-
-		x = x + self.ffn(self.norm2(x))
-		if return_kv:
-			return x, new_kv
-		return x
+	def forward(self, x, mask=None, is_causal=False, block_mask=None):
+		x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
+		return x + self.ffn(self.norm2(x))
 
 	def forward_cached(
 		self, x: torch.Tensor, self_cache: KVCache, pos_offset: int,
-		window: int = 0, mask: torch.Tensor | None = None,
-		cross_cache: KVCache | None = None, ctx_mask: torch.Tensor | None = None
+		window: int = 0, mask: torch.Tensor | None = None
 	) -> torch.Tensor:
 		x = x + self.attn.forward_cached(self.norm1(x), self_cache, pos_offset, window=window, mask=mask)
-		if self.cross is not None:
-			x = x + self.cross.forward_cross_cached(self.norm_c(x), cross_cache, mask=ctx_mask)
 		return x + self.ffn(self.norm2(x))
 
 
@@ -263,93 +238,6 @@ class GatedResidual(nn.Module):
 
 	def forward(self, h, update):
 		return h + self.gate * self.norm(update)
-
-
-def apply_rope_indexed(x: torch.Tensor, rope: RotaryEmbedding, pos: torch.Tensor) -> torch.Tensor:
-	"""Apply RoPE to x [B, H, L, Dh] at arbitrary integer positions pos ([L] or [B, L])."""
-	cos = rope.cos[pos].to(x.dtype)
-	sin = rope.sin[pos].to(x.dtype)
-	if pos.ndim == 1:
-		cos = cos[None, None, :, :]
-		sin = sin[None, None, :, :]
-	else:
-		cos = cos[:, None, :, :]
-		sin = sin[:, None, :, :]
-	x1, x2 = x[..., ::2], x[..., 1::2]
-	return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
-
-
-class ConceptRoPECrossAttn(nn.Module):
-	"""Cross-attention from bytes (pos=avail[t]) to concepts (pos=c) with relative concept-distance RoPE."""
-
-	def __init__(
-		self, dim: int, n_heads: int, ctx_dim: int, max_concepts: int,
-		rope_base: float = 10000.0, qk_norm: bool = True, gate_init: float = 0.5
-	):
-		super().__init__()
-		assert dim % n_heads == 0
-		self.n_heads = n_heads
-		self.head_dim = dim // n_heads
-		self.norm_q = RMSNorm(dim)
-		self.norm_kv = RMSNorm(ctx_dim)
-		self.q = nn.Linear(dim, dim, bias=False)
-		self.kv = nn.Linear(ctx_dim, 2 * dim, bias=False)
-		self.o = nn.Linear(dim, dim, bias=False)
-		self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
-		self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
-		self.rope = RotaryEmbedding(self.head_dim, max_concepts, rope_base)
-		self.gate = nn.Parameter(torch.full((dim,), gate_init))
-
-	def _split(self, x: torch.Tensor) -> torch.Tensor:
-		B, L, _ = x.shape
-		return x.view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
-
-	def forward(self, h: torch.Tensor, ctx: torch.Tensor, avail: torch.Tensor, ctx_block_mask=None) -> torch.Tensor:
-		B, T, _ = h.shape
-		C = ctx.shape[1]
-		q = self._split(self.q(self.norm_q(h)))
-		k, v = self.kv(self.norm_kv(ctx)).chunk(2, dim=-1)
-		k, v = self._split(k), self._split(v)
-		if self.q_norm is not None:
-			q, k = self.q_norm(q), self.k_norm(k)
-
-		q = apply_rope_indexed(q, self.rope, avail)
-		k = self.rope(k, offset=0)
-
-		if ctx_block_mask is not None and q.is_cuda and q.shape[-1] in (16, 32, 64, 128):
-			y = _run_flex_attention(q, k, v, ctx_block_mask)
-		else:
-			if avail.ndim == 1:
-				ctx_mask = torch.arange(C, device=ctx.device)[None, :] <= avail[:, None]
-			else:
-				ctx_mask = (torch.arange(C, device=ctx.device)[None, None, :] <= avail[:, :, None]).unsqueeze(1)
-			y = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask, is_causal=False)
-		out = self.o(y.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim))
-		return h + self.gate * out
-
-	def append_kv(self, concepts: torch.Tensor, cache: KVCache, concept_offset: int) -> None:
-		k, v = self.kv(self.norm_kv(concepts)).chunk(2, dim=-1)
-		k, v = self._split(k), self._split(v)
-		if self.k_norm is not None:
-			k = self.k_norm(k)
-		k = self.rope(k, offset=concept_offset)
-		cache.update(k, v)
-
-	def forward_cached(
-		self, h: torch.Tensor, cache: KVCache, avail: int | torch.Tensor, mask: torch.Tensor | None = None
-	) -> torch.Tensor:
-		B, L, _ = h.shape
-		q = self._split(self.q(self.norm_q(h)))
-		if self.q_norm is not None:
-			q = self.q_norm(q)
-		if isinstance(avail, int):
-			q = self.rope(q, offset=avail)
-		else:
-			q = apply_rope_indexed(q, self.rope, avail)
-		k_view, v_view = cache.view()
-		y = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=mask, is_causal=False)
-		out = self.o(y.transpose(1, 2).reshape(B, L, self.n_heads * self.head_dim))
-		return h + self.gate * out
 
 
 class MultiSlotLocalCross(nn.Module):
@@ -751,16 +639,3 @@ def sliding_block_mask(B: int | None, H: int | None, L: int, window: int, device
 			return (d >= 0) & (d < window)
 		return create_block_mask(mask_mod, None, None, L, L, device=device)
 	return _cached_block_mask(("slide", L, window, str(device)), make)
-
-
-def patch_block_mask(B: int | None, H: int | None, T: int, C: int, patch_size: int, device, exact: bool = False):
-	"""Flex BlockMask for fixed-patch decoder cross-attention (broadcasts across B and H)."""
-	def make():
-		if exact:
-			def mask_mod(b, h, q, kv):
-				return kv <= (q + 1) // patch_size
-		else:
-			def mask_mod(b, h, q, kv):
-				return kv <= q // patch_size
-		return create_block_mask(mask_mod, None, None, T, C, device=device)
-	return _cached_block_mask(("patch", T, C, patch_size, exact, str(device)), make)

@@ -76,7 +76,7 @@ def test_segmented_pooling_matches_fixed_pooling():
 
 
 def test_entropy_lm_frozen_and_excluded_from_optimizers():
-	cfg_fixed = tiny_cfg(patcher="fixed")
+	cfg_fixed = tiny_cfg(patcher="fixed", max_patch_size=6)
 	cfg_ent = tiny_cfg(patcher="entropy", entropy_threshold=7.95, max_patch_size=6)
 	m_fixed = LumenModel(cfg_fixed)
 	m_ent = LumenModel(cfg_ent)

@@ -43,14 +43,10 @@ def _pkm_tiny_cfg(**over):
 		pkm_sparse=True,
 		pkm_query_noise=0.05,
 		pkm_balance_weight=1e-2,
-		pkm_read_loops="1",
 		use_context_memory=True,
 		context_chunk_size=4,
 		use_router=True,
-		router_mode="monotonic",
 		dec_layers=2,
-		decoder_mode="direct",
-		decoder_shift="exact",
 		dec_multi_slot_layer=0,
 		dec_multi_slot_k=2,
 		dec_fast_mem_layer=1,
@@ -127,7 +123,7 @@ def test_knowledge_fill_freeze_policy():
 	m = LumenModel(_pkm_tiny_cfg(pkm_query_noise=0.0))
 	m.apply_freeze_policy("kfill_with_head")
 	assert m.kfill_no_grad_encoder is True
-	assert m.core.kfill_no_grad_before == 1
+	assert m.core.kfill_no_grad_before == 3
 
 	enc_before = m.encoder.embed.weight.detach().clone()
 	core_before = m.core.layers[0].attn.q.weight.detach().clone()
@@ -344,9 +340,6 @@ def test_chat_eval_suite_smoke():
 
 def test_250m_chatbot_configs_parse():
 	for p in (
-		"configs/lumen_250m_pretrain.toml",
-		"configs/lumen_250m_kfill.toml",
-		"configs/lumen_250m_sft.toml",
 		"configs/lumen_250m_fast_1a.toml",
 		"configs/lumen_250m_fast_1b.toml",
 		"configs/lumen_250m_fast_2_kfill.toml",
@@ -362,7 +355,7 @@ def test_post_core_pkm_kfill_zero_core_backward_and_cache_parity():
 	torch.manual_seed(7)
 	cfg = _pkm_tiny_cfg(
 		patcher="fixed", patch_size=5, n_loops=4, active_loops=4,
-		pkm_placement="post_core", pkm_query_noise=0.0, max_seq_len=60,
+		pkm_query_noise=0.0, max_seq_len=60,
 	)
 	m = LumenModel(cfg).eval()
 	x = torch.randint(0, 256, (1, 35))
@@ -402,7 +395,7 @@ def test_loop_curriculum_and_bypass_strict_transfer():
 	torch.manual_seed(9)
 	cfg_1a = _pkm_tiny_cfg(
 		patcher="fixed", patch_size=5, n_loops=4, active_loops=2,
-		pkm_placement="post_core", pkm_query_noise=0.0,
+		pkm_query_noise=0.0,
 		bypass_pkm=True, bypass_context_memory=True, bypass_fast_mem=True, bypass_router=True,
 		max_seq_len=60,
 	)
@@ -425,7 +418,7 @@ def test_loop_curriculum_and_bypass_strict_transfer():
 	# Exact strict=True transfer into Stage 1B (active_loops=4, all modules active!)
 	cfg_1b = _pkm_tiny_cfg(
 		patcher="fixed", patch_size=5, n_loops=4, active_loops=4,
-		pkm_placement="post_core", pkm_query_noise=0.0,
+		pkm_query_noise=0.0,
 		bypass_pkm=False, bypass_context_memory=False, bypass_fast_mem=False, bypass_router=False,
 		max_seq_len=60,
 	)
