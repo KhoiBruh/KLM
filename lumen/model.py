@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
-from .modules.common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask
+from .modules.common import Block, KVCache, RMSNorm, RotaryEmbedding, chunk_causal_mask, sliding_block_mask, sliding_causal_mask
 from .modules.core import CoreCache, LoopedCore
 from .modules.decoder import ByteDecoder
 from .modules.encoder import ByteEncoder
@@ -396,12 +396,20 @@ class BaselineModel(nn.Module):
 		self.grad_ckpt = on
 
 	def forward(self, x):
+		_, T = x.shape
 		h = self.embed(x.long())
+		window = self.cfg.baseline_window
+		if window <= 0 or T <= window:
+			mask, bm, is_causal = None, None, True
+		elif self.cfg.use_flex_attention and x.is_cuda and T >= 128 and (T % 128 == 0 or torch.compiler.is_compiling()):
+			mask, bm, is_causal = None, sliding_block_mask(None, None, T, window, x.device), False
+		else:
+			mask, bm, is_causal = sliding_causal_mask(T, window, x.device), None, False
 		for layer in self.layers:
 			if self.grad_ckpt and self.training:
-				h = torch.utils.checkpoint.checkpoint(layer, h, None, True, use_reentrant=False)
+				h = torch.utils.checkpoint.checkpoint(layer, h, mask, is_causal, bm, use_reentrant=False)
 			else:
-				h = layer(h, is_causal=True)
+				h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
 
 		return self.lm_head(self.norm(h))
 
@@ -412,10 +420,14 @@ class BaselineModel(nn.Module):
 		"""Incremental forward: x [B, L] -> logits [B, L, 256], updating cache in place."""
 		_, L = x.shape
 		pos = cache.byte_pos
-		mask = chunk_causal_mask(L, pos + L, pos, 0, 0, x.device) if (L > 1 and pos > 0) else None
+		window = self.cfg.baseline_window
+		mask = None
+		if L > 1 and (pos > 0 or (window > 0 and L > window)):
+			kv_start = max(0, pos - window + 1) if window > 0 else 0
+			mask = chunk_causal_mask(L, pos + L - kv_start, pos, kv_start, window, x.device)
 		h = self.embed(x.long())
 		for layer, kv in zip(self.layers, cache.kv):
-			h = layer.forward_cached(h, kv, pos, window=0, mask=mask)
+			h = layer.forward_cached(h, kv, pos, window=window, mask=mask)
 		cache.byte_pos = pos + L
 		return self.lm_head(self.norm(h))
 

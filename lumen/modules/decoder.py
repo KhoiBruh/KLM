@@ -14,6 +14,9 @@ class ByteDecoder(nn.Module):
 		self.cfg = cfg
 		self.multi_slot_layer = cfg.dec_multi_slot_layer
 		self.fast_mem_layer = cfg.dec_fast_mem_layer
+		self.global_layer = cfg.dec_global_layer
+		if self.global_layer >= 0:
+			assert self.global_layer < cfg.dec_layers
 		self.bypass_fast_mem = bool(getattr(cfg, "bypass_fast_mem", False))
 		d = cfg.d_lang
 		rope = RotaryEmbedding(d // cfg.n_heads_lang, cfg.max_seq_len, cfg.rope_base)
@@ -70,10 +73,14 @@ class ByteDecoder(nn.Module):
 			c_per_byte = torch.gather(ctx, 1, avail.unsqueeze(-1).expand(-1, -1, ctx.shape[-1]))
 		h = self.concept_gate(h_bytes, self.to_lang(c_per_byte))
 		for i, layer in enumerate(self.layers):
-			if self.grad_ckpt and self.training:
-				h = checkpoint(layer, h, mask, is_causal, bm, use_reentrant=False)
+			if i == self.global_layer:
+				l_mask, l_causal, l_bm = None, True, None
 			else:
-				h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
+				l_mask, l_causal, l_bm = mask, is_causal, bm
+			if self.grad_ckpt and self.training:
+				h = checkpoint(layer, h, l_mask, l_causal, l_bm, use_reentrant=False)
+			else:
+				h = layer(h, mask=l_mask, is_causal=l_causal, block_mask=l_bm)
 			if self.multi_slot is not None and i == self.multi_slot_layer:
 				if self.grad_ckpt and self.training:
 					h = checkpoint(self.multi_slot, h, ctx, avail, use_reentrant=False)
@@ -99,10 +106,17 @@ class ByteDecoder(nn.Module):
 		if L > 1 and (pos_offset > 0 or (window > 0 and L > window)):
 			kv_start = max(0, pos_offset - window + 1) if window > 0 else 0
 			mask = chunk_causal_mask(L, pos_offset + L - kv_start, pos_offset, kv_start, window, h_bytes.device)
+		global_mask = (
+			chunk_causal_mask(L, pos_offset + L, pos_offset, 0, 0, h_bytes.device)
+			if (self.global_layer >= 0 and L > 1 and pos_offset > 0) else None
+		)
 
 		h = self.concept_gate(h_bytes, c_lang)
 		for i, (layer, skv) in enumerate(zip(self.layers, self_kv)):
-			h = layer.forward_cached(h, skv, pos_offset, window=window, mask=mask)
+			if i == self.global_layer:
+				h = layer.forward_cached(h, skv, pos_offset, window=0, mask=global_mask)
+			else:
+				h = layer.forward_cached(h, skv, pos_offset, window=window, mask=mask)
 			if self.multi_slot is not None and i == self.multi_slot_layer:
 				h = self.multi_slot.attend_slots(h, slot_kv[0], slot_kv[1])
 			if self.fast_mem is not None and not self.bypass_fast_mem and i == self.fast_mem_layer:

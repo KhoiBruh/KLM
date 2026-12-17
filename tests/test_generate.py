@@ -231,7 +231,7 @@ def test_kv_cache_and_causality_lumen_full(patcher, multiscale):
 		patcher=patcher, entropy_threshold=7.95, entropy_delta=0.05, max_patch_size=5,
 		dec_multi_slot_layer=1, dec_multi_slot_k=4,
 		dec_fast_mem_layer=2, dec_fast_mem_heads=2, dec_fast_mem_chunk=3,
-		dec_fast_mem_multiscale=multiscale,
+		dec_fast_mem_multiscale=multiscale, dec_global_layer=1,
 		beta_init=0.1,
 		use_context_memory=True, context_chunk_size=3, context_heads=2,
 		context_intra_chunk=(not multiscale),

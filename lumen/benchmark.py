@@ -422,8 +422,8 @@ def eval_probes_suite(model, data_dir: Path, device: str, amp_ctx, quick: bool =
 						logits = model(x).float()
 					ce = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1), reduction="none").view_as(y).cpu()
 
-					is_mono = getattr(model.core, "monotonic_router", False)
-					expected = (model.cfg.n_loops - 1) if is_mono else model.cfg.n_loops
+					is_mono = True
+					expected = model.cfg.n_loops - 1
 					if len(captured) == expected:
 						if is_mono:
 							surv = torch.ones_like(captured[0])

@@ -32,6 +32,7 @@ class ModelConfig:
 	dec_fast_mem_heads: int = 4  # heads for FastWeightCrossRead (d_lang=512, H=4 -> dh=128, 256KB state)
 	dec_fast_mem_chunk: int = 64  # concept chunk size for WY/UT parallelization (exact, invariant to chunk size)
 	dec_fast_mem_multiscale: bool = False  # True: pin half of heads to long-range decay floors (0.985..0.996/concept)
+	dec_global_layer: int = -1  # >=0: use full causal byte attention on this decoder layer (hybrid local:global, 0 extra params)
 	use_qk_norm: bool = False
 	use_flex_attention: bool = False  # compiled sliding masks via FlexAttention (SDPA fallback when eager)
 	tie_embeddings: bool = False
@@ -78,6 +79,7 @@ class ModelConfig:
 	d_model: int = 256
 	n_layers: int = 6
 	n_heads: int = 4
+	baseline_window: int = 0  # 0 = full causal attention; >0 = local sliding window (e.g. 32 for symmetric entropy LM)
 
 	max_seq_len: int = 1024
 	rope_base: float = 10000.0

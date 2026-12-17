@@ -21,6 +21,8 @@ class ByteEncoder(nn.Module):
 			for _ in range(cfg.enc_layers)
 		)
 		self.norm = RMSNorm(d)
+		self.raw_norm = RMSNorm(d)
+		self.raw_gate = nn.Parameter(torch.full((d,), 0.5))
 		self.in_patch_embed = nn.Embedding(cfg.max_patch_size, d)
 		nn.init.normal_(self.in_patch_embed.weight, std=d ** -0.5)
 		self.pool_query_mh = nn.Parameter(
@@ -36,7 +38,8 @@ class ByteEncoder(nn.Module):
 		B, T = x.shape
 		if patch_ids is None:
 			patch_ids = patcher.patch_ids(x)
-		h = self.embed(x.long())
+		e = self.embed(x.long())
+		h = e
 		window = self.cfg.local_window
 		if T <= window:
 			mask, bm, is_causal = None, None, True
@@ -49,7 +52,7 @@ class ByteEncoder(nn.Module):
 				h = checkpoint(layer, h, mask, is_causal, bm, use_reentrant=False)
 			else:
 				h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
-		h = self.norm(h)
+		h = self.norm(h) + self.raw_gate * self.raw_norm(e)
 
 		# Fixed-size patches: fast reshape path (patch_ids is 1D [T]).
 		if patch_ids.ndim == 1:
@@ -67,7 +70,8 @@ class ByteEncoder(nn.Module):
 	def forward_bytes_cached(self, x: torch.Tensor, kv_caches: list[KVCache], pos_offset: int) -> torch.Tensor:
 		"""Incremental byte encoder: x [B, L] -> byte states [B, L, d_lang]."""
 		_, L = x.shape
-		h = self.embed(x.long())
+		e = self.embed(x.long())
+		h = e
 		window = self.cfg.local_window
 		mask = None
 		if L > 1 and (pos_offset > 0 or (window > 0 and L > window)):
@@ -75,7 +79,7 @@ class ByteEncoder(nn.Module):
 			mask = chunk_causal_mask(L, pos_offset + L - kv_start, pos_offset, kv_start, window, x.device)
 		for layer, kv in zip(self.layers, kv_caches):
 			h = layer.forward_cached(h, kv, pos_offset, window=window, mask=mask)
-		return self.norm(h)
+		return self.norm(h) + self.raw_gate * self.raw_norm(e)
 
 	def pool_patch(self, hp: torch.Tensor) -> torch.Tensor:
 		"""Pool a single completed patch hp [B, L_p, d_lang] -> concept [B, 1, d_core]."""
