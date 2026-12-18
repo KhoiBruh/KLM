@@ -129,7 +129,7 @@ class SparseRowRMS(torch.optim.Optimizer):
 		params,
 		lr: float = 1e-2,
 		beta2: float = 0.99,
-		eps: float = 1e-8,
+		eps: float = 1e-12,
 		max_row_norm: float = 1.0,
 		weight_decay: float = 0.0,
 	):

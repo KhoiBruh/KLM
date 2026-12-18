@@ -456,3 +456,17 @@ def test_backup_sync_and_restore(tmp_path: Path):
 	next_step, _, run_ce2, _ = load_checkpoint(fresh_out, m2, opts2, "cpu")
 	assert next_step == 13 and run_ce2 == pytest.approx(1.5)
 
+
+def test_sparse_row_rms_handles_tiny_gradients():
+	# Regression test: old eps=1e-8 crushed 1e-10 sparse PKM grads by ~100x.
+	p = torch.nn.Parameter(torch.zeros(8, 16))
+	opt = SparseRowRMS([p], lr=1e-2)
+	idx = torch.tensor([[1, 3]])
+	vals = torch.full((2, 16), 1e-10)
+	p.grad = torch.sparse_coo_tensor(idx, vals, p.shape).coalesce()
+	opt.step()
+	touched_rms = p.detach()[torch.tensor([1, 3])].pow(2).mean().sqrt().item()
+	untouched_max = p.detach()[torch.tensor([0, 2, 4, 5, 6, 7])].abs().max().item()
+	assert touched_rms > 0.9e-2, f"tiny sparse grad suppressed: rms={touched_rms}"
+	assert untouched_max == 0.0
+

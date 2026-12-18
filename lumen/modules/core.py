@@ -240,15 +240,14 @@ class LoopedCore(nn.Module):
 			else:
 				h = h_acc.to(h0.dtype)
 
-		if sm is not None:
-			if no_grad_cut >= self.active_loops:
-				h = h.detach()
-			if want_pkm_aux:
-				h, pkm_aux = sm(h, return_aux=True)
-			else:
-				h = sm(h)
-
+		if no_grad_cut >= self.active_loops:
+			h = h.detach()
 		out = self.out_norm(h)
+		if sm is not None:
+			if want_pkm_aux:
+				out, pkm_aux = sm(out, return_aux=True)
+			else:
+				out = sm(out)
 		if rt is not None and no_grad_cut < self.active_loops:
 			if is_ouro and not hard_exit and q_list:
 				aux = rt.compute_ponder_kl(q_list, valid_mask=valid_mask)
@@ -395,8 +394,9 @@ class LoopedCore(nn.Module):
 		if is_act:
 			h = h_out if hard_exit else h_acc.to(h0.dtype)
 
+		out = self.out_norm(h)
 		if sm is not None:
-			h = sm(h)
+			out = sm(out)
 
 		cache.concept_pos = pos + K
-		return self.out_norm(h)
+		return out
