@@ -193,8 +193,25 @@ class LumenModel(nn.Module):
 		else:
 			h_bytes, h0 = self.encoder(x, self.patcher, patch_ids=patch_ids)
 		want_mtp = mtp_targets is not None and self.decoder.mtp is not None
-		if return_aux or want_mtp:
-			h, aux = self.core(h0, return_aux=True)
+		want_ouro_aux = (
+			self.training
+			and mtp_targets is not None
+			and getattr(self.cfg, "router_mode", "residual") == "ouro"
+			and getattr(self.cfg, "ouro_aux_weight", 0.0) > 0.0
+			and self.core.router is not None
+			and not self.core.bypass_router
+		)
+		if return_aux or want_mtp or want_ouro_aux:
+			if want_ouro_aux:
+				h, aux, h_rand = self.core(h0, return_aux=True, return_rand_state=True)
+			else:
+				h, aux = self.core(h0, return_aux=True)
+				h_rand = None
+			if want_ouro_aux and h_rand is not None:
+				rand_logits = self.decoder(h_bytes, h_rand, avail)
+				_, rand_ce = lm_loss(rand_logits, mtp_targets, loss_mask=mtp_loss_mask)
+				ouro_term = self.cfg.ouro_aux_weight * rand_ce
+				aux = ouro_term if aux is None else (aux + ouro_term)
 			if want_mtp:
 				logits, h_dec = self.decoder(h_bytes, h, avail, return_hidden=True)
 				mtp_ce = self.decoder.mtp.compute_loss(

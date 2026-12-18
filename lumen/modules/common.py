@@ -216,14 +216,24 @@ class Block(nn.Module):
 		self.norm2 = RMSNorm(dim)
 		self.ffn = SwiGLU(dim, ffn_mult)
 
-	def forward(self, x, mask=None, is_causal=False, block_mask=None):
+	def forward(self, x, mask=None, is_causal=False, block_mask=None, film: torch.Tensor | None = None):
+		if film is not None:
+			s1, b1, g1, s2, b2, g2 = film.to(x.dtype).unbind(0)
+			x = x + g1 * self.attn(self.norm1(x) * (1.0 + s1) + b1, mask=mask, is_causal=is_causal, block_mask=block_mask)
+			return x + g2 * self.ffn(self.norm2(x) * (1.0 + s2) + b2)
 		x = x + self.attn(self.norm1(x), mask=mask, is_causal=is_causal, block_mask=block_mask)
 		return x + self.ffn(self.norm2(x))
 
 	def forward_cached(
 		self, x: torch.Tensor, self_cache: KVCache, pos_offset: int,
-		window: int = 0, mask: torch.Tensor | None = None
+		window: int = 0, mask: torch.Tensor | None = None, film: torch.Tensor | None = None
 	) -> torch.Tensor:
+		if film is not None:
+			s1, b1, g1, s2, b2, g2 = film.to(x.dtype).unbind(0)
+			x = x + g1 * self.attn.forward_cached(
+				self.norm1(x) * (1.0 + s1) + b1, self_cache, pos_offset, window=window, mask=mask
+			)
+			return x + g2 * self.ffn(self.norm2(x) * (1.0 + s2) + b2)
 		x = x + self.attn.forward_cached(self.norm1(x), self_cache, pos_offset, window=window, mask=mask)
 		return x + self.ffn(self.norm2(x))
 

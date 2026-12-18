@@ -1,4 +1,4 @@
-# LUMEN v5.3 Fast-Train — Stage 3: Multi-Turn SFT (164M bytes, seq_len=5120, max_seq_len=10240)
+# [LEGACY v5.3 — PKM chatbot pipeline, no v6.x features] LUMEN v5.3 Fast-Train — Stage 3: Multi-Turn SFT (164M bytes, seq_len=5120, max_seq_len=10240)
 # Freezes 151M PKM values/keys (sft_freeze_pkm) for zero factual forgetting while training the
 # 95M active stack + PKM gate on packed SmolTalk + SmolTalk-Everyday + UltraChat with assistant-only mask.
 [model]

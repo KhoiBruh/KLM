@@ -48,6 +48,7 @@ class ModelConfig:
 	active_loops: int = 0  # 0 = full n_loops; 1..n_loops = Loop Curriculum (fast early pretrain)
 	beta_init: float = 0.1
 	ffn_mult: float = 8 / 3
+	core_loop_film: bool = False  # True: per-loop AdaRMSNorm-Zero (s1, b1, g1, s2, b2, g2) inside LoopedCore blocks
 
 	# Optional modules
 	use_static_memory: bool = False
@@ -73,10 +74,13 @@ class ModelConfig:
 	context_intra_chunk: bool = False  # True: exact per-concept Gated DeltaNet with intra-chunk causality (zero blind spot)
 	core_window: int = 0  # 0 = full causal attention over concepts; >0 = sliding window in concepts
 	# MoR halting router (monotonic survival: loop 0 always runs, survival s^r = s^{r-1} * p^r)
+	router_mode: str = "residual"  # "residual" (v6.1 legacy) | "ouro" (PonderNet ST + KL prior + cumulative-survival early-exit)
 	router_ponder_weight: float = 1e-3
 	router_balance_weight: float = 1e-2
 	router_target_depth: float = 0.0  # 0 = auto 0.75 * n_loops
 	router_threshold: float = 0.0  # 0 = soft routing in eval; >0 = hard early exit tau in eval/inference
+	ouro_kl_weight: float = 1e-2  # PonderNet KL(q || Geometric(1/target_depth)) weight
+	ouro_aux_weight: float = 0.25  # Ouro standalone random-loop decoder CE auxiliary loss weight (0 = off)
 
 	# Baseline (dense causal byte transformer)
 	d_model: int = 256

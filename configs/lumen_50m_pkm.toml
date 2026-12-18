@@ -1,4 +1,4 @@
-# LUMEN v5.3 50M (~49.95M total = ~34.71M active + ~15.24M Sparse PKM post_core, n_loops=6)
+# [LEGACY v5.3 — PKM chatbot pipeline, no v6.x features] LUMEN v5.3 50M (~49.95M total = ~34.71M active + ~15.24M Sparse PKM post_core, n_loops=6)
 # Matched 50M benchmark suite: 5000 steps x 65,536 bytes/step = 327.7M bytes on FineWeb-Edu.
 [model]
 model_type = "lumen"

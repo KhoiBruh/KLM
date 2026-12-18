@@ -1,4 +1,4 @@
-# LUMEN v5.3 Fast-Train — Stage 1B: Full-Architecture Alignment Pretrain (205M bytes)
+# [LEGACY v5.3 — PKM chatbot pipeline, no v6.x features] LUMEN v5.3 Fast-Train — Stage 1B: Full-Architecture Alignment Pretrain (205M bytes)
 # Expands active_loops=2 -> 4 and activates ALL modules:
 # Post-Core Sparse PKM (151M) + ContextMemory + multi-timescale FastWeightCrossRead + monotonic MoR!
 [model]

@@ -3,9 +3,59 @@ A foundation to build optimized LMs (Language Models)
 
 # LUMEN (Latent Unified Memory & Execution Network) architecture
 
+> **Current implementation: LUMEN v6.1** (branch `lumen`, commit `8e9fa5c`).
+> Older generations (v1–v5.3) were removed from the tree and are archived under git tags `v1` … `v5.3`.
+> The *Technical Specification* below is the original design document; section 0 describes what the code actually implements today.
+
+## 0. Implementation Status (v6.1)
+
+### 0.1 Generation history
+
+| Gen | Key change | Tag / commit |
+| :--- | :--- | :--- |
+| v1 | Staged spec implementation: fixed patches → PKM → ContextMemory (Gated DeltaNet) → MoR router → BLT entropy patcher | `v1` |
+| v2 | Exact shift, direct decoder, residual loop, monotonic MoR | `v2` |
+| v3 | Multi-head intra-patch pooling + Concept-RoPE cross-attn | `v3` |
+| v4 | O(T) `MultiSlotLocalCross` (K=4, zero cross-KV cache) | `v4` |
+| v5 | O(1) multi-timescale `FastWeightCrossRead` in the decoder, intra-chunk ContextMemory | `v5` |
+| v5.3 | Post-core Sparse PKM chatbot pipeline, Knowledge-Fill, Loop Curriculum, SFT, Chat CLI/Eval | `v5.3` |
+| v6 | Hybrid decoder (`dec_global_layer`: 3 local + 1 global byte-attn layer), symmetric 32-byte local entropy LM, encoder raw-byte residual → Passkey recall beyond 512 B | `a8b432e` |
+| v6.1 | Sequential Multi-Byte Prediction (MTP, K=5) + lossless self-speculative decoding, K≤4 DeltaNet fast paths | `8e9fa5c` |
+| **v6.2** | LoopedCore optimization: per-loop AdaRMSNorm-Zero (`core_loop_film`), PonderNet/Ouro discrete early-exit (`router_mode="ouro"`, KL-to-Geometric prior, random-loop aux), padding-free router depth loss, cumulative-survival compute-skip in `forward_cached` | working tree |
+
+### 0.2 v6.1 data flow
+
+`bytes → ByteEncoder (local causal attn, window 256) → EntropyPatcher (frozen 32 B-window byte LM, threshold 2.5 bits, avg ≈3.4 B/patch) → LoopedCore (3 shared layers × 6 loops, monotonic MoR + loop-0 ContextMemory) → ByteDecoder (4 layers: MultiSlotLocalCross @1, FastWeightCrossRead + global byte attention @2) → next-byte logits + MultiByteHead (K=5 MTP drafts)`
+
+### 0.3 Differences from the original spec
+- **Static Memory (PKM)** is optional and placed *post-core* (`use_static_memory`); the v6.x reference configs do **not** use it (only the v5.3 configs do).
+- **Contextual Memory** runs at loop 0 inside the core; the decoder additionally reads a fast-weight state (`FastWeightCrossRead`).
+- **Decoder** is hybrid local:global (`dec_global_layer`) instead of purely local, and carries an MTP head that reuses the byte embedding / LM head.
+- **Entropy patcher** uses a separately trained *local-window* (32 B) byte LM so repeated strings always get identical boundaries.
+
+### 0.4 Configs
+
+| Config | Generation | Params | Notes |
+| :--- | :--- | ---: | :--- |
+| `entropy_lm_local.toml` | v6.x dependency | 3.35M | Frozen entropy LM for the patcher (train first) |
+| `lumen_40m.toml` / `baseline_40m.toml` | v6.1 / dense | 39.81M / 39.99M | Matched 40M suite, 4000 steps |
+| `lumen_40m_ouro.toml` | **v6.2** | 39.86M | 40M with `core_loop_film` + `router_mode="ouro"` |
+| `lumen_40m_fast_1a.toml` / `1b.toml` | v6.1 (2-stage) | 39.81M | 1.55× faster 2-stage pretrain (2600 + 1400 steps) |
+| `lumen_50m.toml` / `baseline_50m.toml` | **v6.1** / dense | 50.33M / 49.90M | Matched 50M suite, 5000 steps |
+| `lumen_50m_hybrid.toml` | v6 | 50.25M | v6 hybrid without MTP (reference run in reports) |
+| `lumen_50m_pkm.toml`, `lumen_250m_fast_*.toml` | v5.3 (legacy) | — | PKM / chatbot pipeline, no v6 features |
+| `nano.toml`, `baseline_nano_matched.toml` | early stages | ~3M | Smoke tests |
+
+```bash
+python -m lumen.train configs/entropy_lm_local.toml   # 1. frozen entropy LM
+python -m lumen.train configs/baseline_40m.toml       # 2. dense baseline
+python -m lumen.train configs/lumen_40m.toml          # 3. LUMEN v6.1
+pytest                                                # causality / shape / cache tests
+```
+
 ---
 
-# Technical Specification: Decoupled 4-Region Latent AI Architecture (v2)
+# Technical Specification: Decoupled 4-Region Latent AI Architecture (original design, v2 spec)
 
 ## 1. Overview
 - Modular, tokenizer-free, **autoregressive** neural architecture that decouples **Language I/O**, **Latent Reasoning**, **Static Knowledge**, and **Contextual Memory** into isolated weight regions.

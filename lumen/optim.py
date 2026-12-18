@@ -7,7 +7,7 @@ import torch.nn as nn
 # Name fragments that always go to AdamW, even if 2D.
 ADAMW_KEYWORDS = (
 	"embed", "lm_head", "router", "gate", "pkm", "step_emb", "bos",
-	"decay", "strength", "pool_query", "fast_init"
+	"decay", "strength", "pool_query", "fast_init", "loop_film", "loop_scale"
 )
 
 

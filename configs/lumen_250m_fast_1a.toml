@@ -1,4 +1,4 @@
-# LUMEN v5.3 Fast-Train — Stage 1A: Ultra-Fast Base Pretrain (500M bytes)
+# [LEGACY v5.3 — PKM chatbot pipeline, no v6.x features] LUMEN v5.3 Fast-Train — Stage 1A: Ultra-Fast Base Pretrain (500M bytes)
 # FixedPatcher P=5 with seq_len=2560 (C=512 exact, 100% single-graph torch.compile)
 # + Loop Curriculum (active_loops=2) + bypass PKM/ContextMem/FastMem/MoR for max throughput!
 # Keeps all module weights in checkpoint so Stage 1B loads with strict=True.

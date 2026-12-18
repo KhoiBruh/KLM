@@ -1,4 +1,4 @@
-# LUMEN v5.3 Fast-Train — Stage 2: Ultra-Fast Post-Core PKM Knowledge-Fill (410M bytes)
+# [LEGACY v5.3 — PKM chatbot pipeline, no v6.x features] LUMEN v5.3 Fast-Train — Stage 2: Ultra-Fast Post-Core PKM Knowledge-Fill (410M bytes)
 # Because pkm_placement="post_core", 100% of ByteEncoder AND 100% of LoopedCore (all 20 layers!)
 # run under torch.no_grad(); backward ONLY traverses the 4-layer d=512 ByteDecoder -> 151M Sparse PKM!
 [model]
