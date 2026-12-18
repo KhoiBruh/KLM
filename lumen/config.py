@@ -17,9 +17,9 @@ class ModelConfig:
 	enc_layers: int = 2
 	dec_layers: int = 2
 	local_window: int = 512  # causal sliding window over bytes
-	patcher: str = "fixed"  # "fixed" | "entropy"
+	patcher: str = "fixed"  # "fixed" | "entropy" | "space"
 	patch_size: int = 4
-	# Entropy patcher (stage 5, BLT-style): split when H(x_t | x_<t) > threshold (bits)
+	# Entropy patcher (legacy v6.1/6.2, BLT-style): split when H(x_t | x_<t) > threshold (bits)
 	entropy_threshold: float = 2.0
 	entropy_delta: float = 0.0  # optional jump H_t - H_{t-1} > delta (bits); 0 = off
 	max_patch_size: int = 16

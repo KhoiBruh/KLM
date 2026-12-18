@@ -36,8 +36,8 @@ class LumenCache:
 		self.concept_lang_cap: int = model.core.rope_max + 1
 		self.concept_lang: torch.Tensor | None = None
 		self.n_concepts: int = 0
-		self.ent_cache: EntropyPatcherCache | None = (
-			model.patcher.init_cache() if isinstance(model.patcher, EntropyPatcher) else None
+		self.ent_cache = (
+			model.patcher.init_cache() if hasattr(model.patcher, "init_cache") else None
 		)
 		self.bos_initialized: bool = False
 		self.byte_pos: int = 0

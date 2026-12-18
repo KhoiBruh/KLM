@@ -21,7 +21,8 @@ A foundation to build optimized LMs (Language Models)
 | v5.3 | Post-core Sparse PKM chatbot pipeline, Knowledge-Fill, Loop Curriculum, SFT, Chat CLI/Eval | `v5.3` |
 | v6 | Hybrid decoder (`dec_global_layer`: 3 local + 1 global byte-attn layer), symmetric 32-byte local entropy LM, encoder raw-byte residual → Passkey recall beyond 512 B | `a8b432e` |
 | v6.1 | Sequential Multi-Byte Prediction (MTP, K=5) + lossless self-speculative decoding, K≤4 DeltaNet fast paths | `8e9fa5c` |
-| **v6.2** | LoopedCore optimization: per-loop AdaRMSNorm-Zero (`core_loop_film`), PonderNet/Ouro discrete early-exit (`router_mode="ouro"`, KL-to-Geometric prior, random-loop aux), padding-free router depth loss, cumulative-survival compute-skip in `forward_cached` | working tree |
+| v6.2 | LoopedCore optimization: per-loop 6-vec AdaRMSNorm (`core_loop_film`), PonderNet/Ouro discrete early-exit (`router_mode="ouro"`), padding-free router depth loss, cumulative-survival compute-skip in `forward_cached` + `<think>` reasoning SFT | `v6.2` |
+| **v6.3** | Unified `SpacePatcher` (`patcher="space"`, 0-param symmetric UTF-8 lexical boundary, avg ~5.17 B/patch): drops external 3.35M entropy LM, beats Dense 40M BPB and hits 152–174 B/s MTP | HEAD |
 
 ### 0.2 v6.1 data flow
 
@@ -39,7 +40,8 @@ A foundation to build optimized LMs (Language Models)
 | :--- | :--- | ---: | :--- |
 | `entropy_lm_local.toml` | v6.x dependency | 3.35M | Frozen entropy LM for the patcher (train first) |
 | `lumen_40m.toml` / `baseline_40m.toml` | v6.1 / dense | 39.81M / 39.99M | Matched 40M suite, 4000 steps |
-| `lumen_40m_ouro.toml` | **v6.2** | 39.86M | 40M with `core_loop_film` + `router_mode="ouro"` |
+| `lumen_40m_ouro_space.toml` | **v6.3** | 39.87M | Recommended 40M: `SpacePatcher` + Ouro + 6-vec AdaRMSNorm (0 external LM) |
+| `lumen_40m_ouro.toml` | v6.2 | 39.87M | 40M with legacy `EntropyPatcher` + Ouro + 6-vec AdaRMSNorm |
 | `lumen_40m_fast_1a.toml` / `1b.toml` | v6.1 (2-stage) | 39.81M | 1.55× faster 2-stage pretrain (2600 + 1400 steps) |
 | `lumen_50m.toml` / `baseline_50m.toml` | **v6.1** / dense | 50.33M / 49.90M | Matched 50M suite, 5000 steps |
 | `lumen_50m_hybrid.toml` | v6 | 50.25M | v6 hybrid without MTP (reference run in reports) |

@@ -126,3 +126,48 @@ def test_entropy_patcher_optimizer_step():
 		m.zero_grad()
 		losses.append(loss.item())
 	assert losses[-1] < losses[0]
+
+
+@pytest.mark.parametrize("t", [0, 1, 7, 15, 29])
+def test_space_patcher_strict_causality(t):
+	cfg = tiny_cfg(
+		patcher="space", max_patch_size=6,
+		use_context_memory=True, context_chunk_size=4,
+		use_router=True, router_mode="ouro", core_loop_film=True,
+	)
+	m = LumenModel(cfg).eval()
+	text = b"The quick brown fox jumps over 123 lazy dogs! (a+b=42)\n"
+	x = torch.tensor([list(text[:40]), list(text[5:45])], dtype=torch.long)
+	x2 = x.clone()
+	x2[:, t] = (x2[:, t] + 13) % 256
+	with torch.no_grad():
+		a, b = m(x), m(x2)
+	assert torch.allclose(a[:, :t], b[:, :t], atol=1e-5), f"space leaked future byte at t={t}"
+	assert not torch.allclose(a[:, t:], b[:, t:]), f"space byte t={t} had no effect"
+
+
+def test_space_patcher_cached_exact_and_snapshot():
+	cfg = tiny_cfg(
+		patcher="space", max_patch_size=6,
+		use_context_memory=True, context_chunk_size=4,
+		use_router=True, router_mode="ouro", core_loop_film=True, mtp_steps=2,
+	)
+	m = LumenModel(cfg).eval()
+	text = b"Compute: (37 + 48) * 3 = 255! Hello, world.\n"
+	x = torch.tensor([list(text[:36])], dtype=torch.long)
+	with torch.no_grad():
+		full = m(x)
+		cache = m.init_cache()
+		outs = [m.forward_cached(x[:, i:i + 1], cache) for i in range(x.shape[1])]
+		inc = torch.cat(outs, dim=1)
+		assert torch.allclose(full, inc, atol=1e-4), "space 1-by-1 cache mismatch"
+
+		cache2 = m.init_cache()
+		y0 = m.forward_cached(x[:, :11], cache2)
+		snap = cache2.snapshot()
+		y1 = m.forward_cached(x[:, 11:23], cache2)
+		cache2.restore(snap)
+		y1_re = m.forward_cached(x[:, 11:23], cache2)
+		y2 = m.forward_cached(x[:, 23:], cache2)
+		assert torch.allclose(y1, y1_re, atol=1e-5), "space snapshot/restore mismatch"
+		assert torch.allclose(full, torch.cat([y0, y1_re, y2], dim=1), atol=1e-4), "space chunked cache mismatch"

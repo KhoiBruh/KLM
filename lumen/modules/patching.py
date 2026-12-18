@@ -272,11 +272,184 @@ class EntropyPatcherCache:
 		self.pending_H = pending_H
 
 
+def _build_byte_class_table() -> list[int]:
+	"""Map 0..255 -> 0 (whitespace/ctrl), 1 (letter/UTF-8 multibyte), 2 (digit), 3 (punct/symbol)."""
+	tbl = [3] * 256
+	for b in range(256):
+		if b <= 32 or b == 127:
+			tbl[b] = 0
+		elif (65 <= b <= 90) or (97 <= b <= 122) or b >= 128 or b == 95:
+			tbl[b] = 1
+		elif 48 <= b <= 57:
+			tbl[b] = 2
+		else:
+			tbl[b] = 3
+	return tbl
+
+
+def _boundaries_to_pids_avail(
+	trig: torch.Tensor, max_patch_size: int, max_concepts: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+	"""Convert causal close-after triggers [B, T] (trig[:, s] = start new patch at s+1) -> (pids, avail)."""
+	B, T = trig.shape
+	device = trig.device
+	base_start = torch.zeros(B, T + 1, device=device, dtype=torch.bool)
+	base_start[:, 0] = True
+	base_start[:, 1:] = trig
+	if max_patch_size >= T + 1:
+		is_start = base_start
+	else:
+		idx = torch.arange(T + 1, device=device)[None, :].expand(B, T + 1)
+		last_trig = torch.where(base_start, idx, 0).cummax(dim=1).values
+		dist = idx - last_trig
+		is_start = base_start | ((dist > 0) & (dist % max_patch_size == 0))
+	pids_ext = is_start.long().cumsum(dim=1) - 1  # [B, T+1]
+	if max_concepts > 0:
+		pids_ext = pids_ext.clamp(max=max_concepts - 1)
+	return pids_ext[:, :-1], pids_ext[:, 1:]
+
+
+class SpacePatcherCache:
+	"""O(1) incremental state for SpacePatcher."""
+
+	def __init__(self):
+		self.byte_pos: int = 0
+		self.last_trig: int = 0
+		self.last_pid: int = 0
+		self.prev_cls: int = -1
+		self.pending_trig: bool = False
+
+	def reset(self):
+		self.byte_pos = 0
+		self.last_trig = 0
+		self.last_pid = 0
+		self.prev_cls = -1
+		self.pending_trig = False
+
+	def snapshot(self) -> tuple:
+		return (self.byte_pos, self.last_trig, self.last_pid, self.prev_cls, self.pending_trig)
+
+	def restore(self, snap: tuple) -> None:
+		self.byte_pos, self.last_trig, self.last_pid, self.prev_cls, self.pending_trig = snap
+
+
+class SpacePatcher(nn.Module):
+	"""Strictly causal, 0-param, 100% symmetric lexical UTF-8 boundary patcher (SpaceByte-style).
+
+	Closes the current patch right after byte s (starting a new patch at s+1) when:
+	  - byte s is whitespace/control and byte s-1 was not (so words end cleanly after trailing space), OR
+	  - byte s is punctuation/symbol, OR
+	  - class transition between letters (1) and digits (2), OR
+	  - patch length reaches max_patch_size.
+	Depends strictly on x[:, :s+1] -> avail[:, s] never peeks at x[:, s+1].
+	"""
+
+	def __init__(self, cfg):
+		super().__init__()
+		self.max_patch_size = int(cfg.max_patch_size)
+		self.max_concepts = int(cfg.entropy_max_concepts)
+		tbl = _build_byte_class_table()
+		self.register_buffer("_cls_table", torch.tensor(tbl, dtype=torch.long), persistent=False)
+		self._cls_list = tbl
+		self._last_stats: dict[str, float] = {}
+		self._stat_tensors: tuple[torch.Tensor, int] | None = None
+
+	def patch_ids_and_avail(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+		B, T = x.shape
+		cls = self._cls_table[x.long()]  # [B, T]
+		prev_cls = torch.full_like(cls, -1)
+		if T > 1:
+			prev_cls[:, 1:] = cls[:, :-1]
+		is_space_end = (cls == 0) & (prev_cls != 0)
+		is_punct = cls == 3
+		is_alnum_switch = ((cls == 1) & (prev_cls == 2)) | ((cls == 2) & (prev_cls == 1))
+		trig = is_space_end | is_punct | is_alnum_switch
+		pids, avail = _boundaries_to_pids_avail(trig, self.max_patch_size, self.max_concepts)
+		if not torch.compiler.is_compiling():
+			self._stat_tensors = (pids[:, -1].detach(), T)
+		return pids, avail
+
+	def patch_ids(self, x: torch.Tensor) -> torch.Tensor:
+		pids, _ = self.patch_ids_and_avail(x)
+		return pids
+
+	def health_stats(self) -> dict[str, float]:
+		if self._stat_tensors is not None:
+			last_pid, T = self._stat_tensors
+			self._last_stats = dict(
+				avg_patch_len=float(T / (last_pid.float().mean().item() + 1.0)),
+				max_concepts=float(last_pid.max().item() + 1),
+				entropy_mean=0.0,
+			)
+			self._stat_tensors = None
+		return dict(self._last_stats)
+
+	def init_cache(self) -> SpacePatcherCache:
+		return SpacePatcherCache()
+
+	def patch_ids_and_avail_cached(
+		self, x: torch.Tensor, cache: SpacePatcherCache
+	) -> tuple[list[int], list[int]]:
+		B, L = x.shape
+		if B != 1:
+			raise ValueError(f"SpacePatcher cache requires batch_size=1, got {B}")
+		bs = x[0].tolist()
+		pids: list[int] = []
+		pos = cache.byte_pos
+		max_p = self.max_patch_size
+		max_c = self.max_concepts
+		cls_list = self._cls_list
+
+		for s in range(L):
+			t = pos + s
+			if t == 0:
+				cache.last_trig = 0
+				cache.last_pid = 0
+				pids.append(0)
+			else:
+				if cache.pending_trig:
+					cache.last_trig = t
+					is_start = True
+				else:
+					dist = t - cache.last_trig
+					is_start = (dist > 0) and (dist % max_p == 0)
+				if is_start:
+					nxt = cache.last_pid + 1
+					if max_c > 0 and nxt >= max_c:
+						nxt = max_c - 1
+					cache.last_pid = nxt
+				pids.append(cache.last_pid)
+
+			c = cls_list[bs[s]]
+			p = cache.prev_cls
+			cache.pending_trig = (
+				(c == 0 and p != 0)
+				or (c == 3)
+				or ((c == 1 and p == 2) or (c == 2 and p == 1))
+			)
+			cache.prev_cls = c
+
+		cache.byte_pos = pos + L
+		t_next = cache.byte_pos
+		if cache.pending_trig:
+			is_start_next = True
+		else:
+			dist = t_next - cache.last_trig
+			is_start_next = (dist > 0) and (dist % max_p == 0)
+		avail_last = cache.last_pid + (1 if is_start_next else 0)
+		if max_c > 0 and avail_last >= max_c:
+			avail_last = max_c - 1
+		return pids, pids[1:] + [avail_last]
+
+
 def build_patcher(cfg):
 	if cfg.patcher == "fixed":
 		return FixedPatcher(cfg.patch_size)
 
 	if cfg.patcher == "entropy":
 		return EntropyPatcher(cfg)
+
+	if cfg.patcher == "space":
+		return SpacePatcher(cfg)
 
 	raise ValueError(f"unknown patcher {cfg.patcher}")

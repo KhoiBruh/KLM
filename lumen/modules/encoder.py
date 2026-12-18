@@ -33,11 +33,9 @@ class ByteEncoder(nn.Module):
 		self.out_norm = RMSNorm(cfg.d_core)
 		self.grad_ckpt = False
 
-	def forward(self, x: torch.Tensor, patcher, patch_ids: torch.Tensor | None = None):
-		"""x: [B, T] uint8/long -> (byte states [B,T,d_lang], concepts [B,C,d_core])."""
-		B, T = x.shape
-		if patch_ids is None:
-			patch_ids = patcher.patch_ids(x)
+	def encode_bytes(self, x: torch.Tensor) -> torch.Tensor:
+		"""Run causal local byte encoder: x [B, T] -> byte states [B, T, d_lang]."""
+		_, T = x.shape
 		e = self.embed(x.long())
 		h = e
 		window = self.cfg.local_window
@@ -52,20 +50,26 @@ class ByteEncoder(nn.Module):
 				h = checkpoint(layer, h, mask, is_causal, bm, use_reentrant=False)
 			else:
 				h = layer(h, mask=mask, is_causal=is_causal, block_mask=bm)
-		h = self.norm(h) + self.raw_gate * self.raw_norm(e)
+		return self.norm(h) + self.raw_gate * self.raw_norm(e)
 
-		# Fixed-size patches: fast reshape path (patch_ids is 1D [T]).
+	def pool_from_bytes(self, h: torch.Tensor, patcher, patch_ids: torch.Tensor) -> torch.Tensor:
+		"""Pool encoded byte states [B, T, d_lang] -> concepts [B, C, d_core]."""
+		T = h.shape[1]
 		if patch_ids.ndim == 1:
 			C = patcher.num_patches(T)
-			P = T // C
-			return h, self.pool_fixed_patches(h, P)
-
-		# Variable-length patches (entropy patcher): segmented softmax pooling over [B, T].
+			return self.pool_fixed_patches(h, T // C)
 		if self.cfg.entropy_max_concepts > 0:
 			C = min(T, self.cfg.entropy_max_concepts)
 		else:
 			C = int(patch_ids.max().item()) + 1
-		return h, self.pool_variable_patches(h, patch_ids, C)
+		return self.pool_variable_patches(h, patch_ids, C)
+
+	def forward(self, x: torch.Tensor, patcher, patch_ids: torch.Tensor | None = None):
+		"""x: [B, T] uint8/long -> (byte states [B,T,d_lang], concepts [B,C,d_core])."""
+		if patch_ids is None:
+			patch_ids = patcher.patch_ids(x)
+		h = self.encode_bytes(x)
+		return h, self.pool_from_bytes(h, patcher, patch_ids)
 
 	def forward_bytes_cached(self, x: torch.Tensor, kv_caches: list[KVCache], pos_offset: int) -> torch.Tensor:
 		"""Incremental byte encoder: x [B, L] -> byte states [B, L, d_lang]."""
